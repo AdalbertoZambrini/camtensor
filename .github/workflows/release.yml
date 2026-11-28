@@ -68,9 +68,9 @@ jobs:
         run: |
           uv python install ${{ matrix.python }}
           uv venv -p ${{ matrix.python }} .venv-ft
-          uv pip install -p .venv-ft/Scripts/python maturin
-          .venv-ft/Scripts/python -m maturin build --release -m crates/camtensor-py/Cargo.toml -o dist \
-            --no-default-features --features cuda,ffmpeg,jpeg -i .venv-ft/Scripts/python
+          uv pip install -p .venv-ft maturin
+          .venv-ft/Scripts/python.exe -m maturin build --release -m crates/camtensor-py/Cargo.toml -o dist \
+            --no-default-features --features cuda,ffmpeg,jpeg -i .venv-ft/Scripts/python.exe
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-ft-${{ matrix.os }}-${{ matrix.python }}

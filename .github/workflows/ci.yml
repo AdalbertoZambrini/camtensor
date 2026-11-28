@@ -187,11 +187,11 @@ jobs:
         run: |
           uv python install ${{ matrix.python }}
           uv venv -p ${{ matrix.python }} .venv-ft
-          if [ "$RUNNER_OS" = "Windows" ]; then PY=.venv-ft/Scripts/python; else PY=.venv-ft/bin/python; fi
-          uv pip install -p $PY maturin numpy pytest
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=.venv-ft/Scripts/python.exe; else PY=.venv-ft/bin/python; fi
+          uv pip install -p .venv-ft maturin numpy pytest
           $PY -m maturin build --release -m crates/camtensor-py/Cargo.toml -o dist-ft \
             --no-default-features --features cuda,ffmpeg,jpeg -i $PY
-          uv pip install -p $PY --no-index --find-links dist-ft camtensor
+          uv pip install -p .venv-ft --no-index --find-links dist-ft camtensor
           $PY -c "import sys, camtensor; assert not sys._is_gil_enabled(), 'GIL re-enabled'"
           $PY -m pytest crates/camtensor-py/tests -q
 
