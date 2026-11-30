@@ -43,6 +43,8 @@ example with `ffmpeg -re -stream_loop -1 -i cam10.mp4 -c copy -f rtsp rtsp://127
 
 ```bash
 python scripts/demo/terminal_cast.py --camtensor /path/to/camtensor --url rtsp://127.0.0.1:8554/cam01 --out demo-terminal.gif
+# re-render a saved run without running it again
+python scripts/demo/terminal_cast.py --cast demo-terminal.cast --out demo-terminal.gif
 ```
 
 The commands run for real, and their output and timings are also saved as an

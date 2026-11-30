@@ -9,7 +9,7 @@ camtensor replaces the glue every video-AI project rewrites (`VideoCapture` → 
 
 ![16 cameras decoded on NVDEC and batched into YOLOX-s; the motion gate decodes only the cameras that show movement](docs/assets/demo.gif)
 
-<sub>16 simulated 1080p cameras on one laptop GPU (RTX 5070). Each tile is the tensor camtensor hands to YOLOX-s; green cameras show motion and are fully decoded, idle ones decode keyframes only. Recorded with <a href="scripts/demo">scripts/demo</a>.</sub>
+<sub>16 simulated 1080p cameras on one laptop GPU. Each tile is the tensor camtensor hands to YOLOX-s; green cameras show motion and are fully decoded, idle ones decode keyframes only. Recorded with <a href="scripts/demo">scripts/demo</a>.</sub>
 
 ```python
 import camtensor as ct, torch

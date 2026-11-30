@@ -42,6 +42,19 @@ def run(cmd: list[str], display: str):
     return display, lines, time.monotonic() - t0
 
 
+def load_cast(path: Path):
+    """Reads a cast written by this script back as [(command, [(t, line)], duration)]."""
+    recorded = []
+    for raw in path.read_text(encoding="utf-8").splitlines()[1:]:
+        t, _, text = json.loads(raw)
+        text = text.rstrip("\r\n")
+        if text.startswith("$ "):
+            recorded.append((text[2:], [], t))
+        else:
+            recorded[-1][1].append((t - recorded[-1][2], text))
+    return [(d, lines, lines[-1][0] if lines else 0.0) for d, lines, _ in recorded]
+
+
 def spans(line: str, is_cmd: bool):
     """Colour spans for one terminal line."""
     if is_cmd:
@@ -75,7 +88,7 @@ class Screen:
         d.rectangle((0, 0, self.w, 28), fill=BAR)
         for i, c in enumerate(((255, 95, 86), (255, 189, 46), (39, 201, 63))):
             d.ellipse((14 + i * 20, 9, 26 + i * 20, 21), fill=c)
-        title = "camtensor — RTX 5070 Laptop · i9-14900HX"
+        title = "camtensor"
         d.text(((self.w - d.textlength(title, font=self.font)) / 2, 6), title, font=self.font, fill=MUTED)
         visible = self.lines[-ROWS:]
         for r, (line, is_cmd) in enumerate(visible):
@@ -93,7 +106,8 @@ class Screen:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--camtensor", default="camtensor")
-    ap.add_argument("--url", required=True)
+    ap.add_argument("--url", help="RTSP URL to probe and bench")
+    ap.add_argument("--cast", type=Path, help="render an existing cast instead of running the commands")
     ap.add_argument("--streams", type=int, default=16)
     ap.add_argument("--out", type=Path, default=Path("terminal.gif"))
     ap.add_argument("--idle", type=float, default=1.2)
@@ -110,7 +124,12 @@ def main():
             f"camtensor bench {a.url} --streams {a.streams} --dtype f16 --batch 16",
         ),
     ]
-    recorded = [run(cmd, disp) for cmd, disp in steps]
+    if a.cast:
+        recorded = load_cast(a.cast)
+    elif a.url:
+        recorded = [run(cmd, disp) for cmd, disp in steps]
+    else:
+        ap.error("--url or --cast is required")
 
     # asciinema v2 cast with the real timings.
     cast = [json.dumps({"version": 2, "width": COLS, "height": ROWS, "title": "camtensor"})]
@@ -120,7 +139,8 @@ def main():
         for ts, line in lines:
             cast.append(json.dumps([round(t + ts, 3), "o", line + "\r\n"]))
         t += dur + 1.0
-    a.out.with_suffix(".cast").write_text("\n".join(cast) + "\n", encoding="utf-8")
+    if not a.cast:
+        a.out.with_suffix(".cast").write_text("\n".join(cast) + "\n", encoding="utf-8")
 
     scr = Screen(a.fonts)
     frames: list[tuple[Image.Image, int]] = []
