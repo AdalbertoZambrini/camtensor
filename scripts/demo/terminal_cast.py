@@ -116,6 +116,7 @@ def main():
 
     ct = a.camtensor
     steps = [
+        ([ct, "caps"], "camtensor caps"),
         ([ct, "--log", "warn", "probe", a.url, "--seconds", "3"], f"camtensor probe {a.url} --seconds 3"),
         (
             [ct, "--log", "warn", "bench", a.url, "--streams", str(a.streams), "--dtype", "f16",
@@ -124,8 +125,7 @@ def main():
         ),
     ]
     if a.cast:
-        shown = {disp for _, disp in steps} if a.url else None
-        recorded = [r for r in load_cast(a.cast) if shown is None or r[0] in shown]
+        recorded = load_cast(a.cast)
     elif a.url:
         recorded = [run(cmd, disp) for cmd, disp in steps]
     else:

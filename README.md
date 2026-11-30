@@ -41,7 +41,7 @@ Video inference is often limited by everything that happens *before* the model r
 <details>
 <summary>Reproduce it with the CLI: <code>camtensor bench</code></summary>
 
-![camtensor probe and a 16-stream bench: 400 images/s at 23% CPU](docs/assets/demo-terminal.gif)
+![camtensor caps, probe and a 16-stream bench: 400 images/s at 23% CPU](docs/assets/demo-terminal.gif)
 
 </details>
 
