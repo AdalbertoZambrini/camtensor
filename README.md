@@ -7,6 +7,10 @@ camtensor replaces the glue every video-AI project rewrites (`VideoCapture` → 
 [![CI](https://github.com/AdalbertoZambrini/camtensor/actions/workflows/ci.yml/badge.svg)](https://github.com/AdalbertoZambrini/camtensor/actions/workflows/ci.yml)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 
+![16 cameras decoded on NVDEC and batched into YOLOX-s; the motion gate decodes only the cameras that show movement](docs/assets/demo.gif)
+
+<sub>16 simulated 1080p cameras on one laptop GPU. Each tile is the tensor camtensor hands to YOLOX-s; green cameras show motion and are fully decoded, idle ones decode keyframes only. Recorded with <a href="scripts/demo">scripts/demo</a>.</sub>
+
 ```python
 import camtensor as ct, torch
 
@@ -33,6 +37,13 @@ Video inference is often limited by everything that happens *before* the model r
 |---|---:|---:|---:|
 | OpenCV `VideoCapture` + NumPy | 156 (cannot keep up) | 762% | 2.4 GB |
 | **camtensor (NVDEC)** | **400 (real time)** | **25%** | **0.5 GB** |
+
+<details>
+<summary>Reproduce it with the CLI: <code>camtensor bench</code></summary>
+
+![camtensor caps, probe and a 16-stream bench: 400 images/s at 23% CPU](docs/assets/demo-terminal.gif)
+
+</details>
 
 camtensor on NVDEC keeps **48 full-HD cameras in real time on less than one CPU core**. Methodology and more numbers are in [docs/benchmarks.md](docs/benchmarks.md). Validation covers emulated camera faults, PyTorch zero-copy and a 60-minute soak with no memory growth; see [docs/validation.md](docs/validation.md).
 
