@@ -18,3 +18,7 @@ __pycache__/
 .DS_Store
 Cargo.lock.bak
 /.claude/
+
+# TLS files MediaMTX generates when started from the repo
+/auto.crt
+/auto.key
