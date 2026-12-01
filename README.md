@@ -7,9 +7,9 @@ camtensor replaces the glue every video-AI project rewrites (`VideoCapture` → 
 [![CI](https://github.com/AdalbertoZambrini/camtensor/actions/workflows/ci.yml/badge.svg)](https://github.com/AdalbertoZambrini/camtensor/actions/workflows/ci.yml)
 ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
 
-![16 cameras decoded on NVDEC and batched into YOLOX-s; the motion gate decodes only the cameras that show movement](docs/assets/demo.gif)
+![16 cameras decoded on NVDEC and batched into YOLOX-s; the motion gate decodes only the cameras that show movement](https://raw.githubusercontent.com/AdalbertoZambrini/camtensor/main/docs/assets/demo.gif)
 
-<sub>16 simulated 1080p cameras on one laptop GPU. Each tile is the tensor camtensor hands to YOLOX-s; green cameras show motion and are fully decoded, idle ones decode keyframes only. Recorded with <a href="scripts/demo">scripts/demo</a>.</sub>
+<sub>16 simulated 1080p cameras on one laptop GPU. Each tile is the tensor camtensor hands to YOLOX-s; green cameras show motion and are fully decoded, idle ones decode keyframes only. Recorded with <a href="https://github.com/AdalbertoZambrini/camtensor/tree/main/scripts/demo">scripts/demo</a>.</sub>
 
 ```python
 import camtensor as ct, torch
@@ -29,8 +29,8 @@ for batch in eng.batches("detector"):
 Video inference is often limited by everything that happens *before* the model runs. A typical pipeline decodes on the CPU and touches every full-resolution pixel 4–6 times. It then copies frames across PCIe, and often decodes every frame of cameras that show an empty corridor.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench-dark.svg">
-  <img alt="16 RTSP cameras, 1080p25 H.264: OpenCV + NumPy delivers 156 images/s at 762% CPU; camtensor with CPU decode 389 images/s at 454%; camtensor with NVDEC 400 images/s (real time) at 25% CPU" src="docs/assets/bench-light.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/AdalbertoZambrini/camtensor/main/docs/assets/bench-dark.svg">
+  <img alt="16 RTSP cameras, 1080p25 H.264: OpenCV + NumPy delivers 156 images/s at 762% CPU; camtensor with CPU decode 389 images/s at 454%; camtensor with NVDEC 400 images/s (real time) at 25% CPU" src="https://raw.githubusercontent.com/AdalbertoZambrini/camtensor/main/docs/assets/bench-light.svg" width="100%">
 </picture>
 
 | 16 × 1080p H.264 cameras | Images/s | CPU | RAM |
@@ -41,11 +41,11 @@ Video inference is often limited by everything that happens *before* the model r
 <details>
 <summary>Reproduce it with the CLI: <code>camtensor bench</code></summary>
 
-![camtensor caps, probe and a 16-stream bench: 400 images/s at 23% CPU](docs/assets/demo-terminal.gif)
+![camtensor caps, probe and a 16-stream bench: 400 images/s at 23% CPU](https://raw.githubusercontent.com/AdalbertoZambrini/camtensor/main/docs/assets/demo-terminal.gif)
 
 </details>
 
-camtensor on NVDEC keeps **48 full-HD cameras in real time on less than one CPU core**. Methodology and more numbers are in [docs/benchmarks.md](docs/benchmarks.md). Validation covers emulated camera faults, PyTorch zero-copy and a 60-minute soak with no memory growth; see [docs/validation.md](docs/validation.md).
+camtensor on NVDEC keeps **48 full-HD cameras in real time on less than one CPU core**. Methodology and more numbers are in [docs/benchmarks.md](https://github.com/AdalbertoZambrini/camtensor/blob/main/docs/benchmarks.md). Validation covers emulated camera faults, PyTorch zero-copy and a 60-minute soak with no memory growth; see [docs/validation.md](https://github.com/AdalbertoZambrini/camtensor/blob/main/docs/validation.md).
 
 ## Features
 
@@ -132,7 +132,7 @@ for batch in eng.batches("stage1"):
             out = second_model(torch.from_dlpack(crops))
 ```
 
-See [examples/python/keypoint_crops.py](examples/python/keypoint_crops.py).
+See [examples/python/keypoint_crops.py](https://github.com/AdalbertoZambrini/camtensor/blob/main/examples/python/keypoint_crops.py).
 
 ## Multi-GPU
 
@@ -187,12 +187,12 @@ curl localhost:7070/v1/stats
 
 | Example | Shows |
 |---|---|
-| [`examples/python/quickstart.py`](examples/python/quickstart.py) | Stream to PyTorch (GPU) or NumPy |
-| [`examples/python/onnxruntime_iobinding.py`](examples/python/onnxruntime_iobinding.py) | ONNX Runtime CUDA with IOBinding: the model reads camtensor's buffer directly |
-| [`examples/python/tensorrt_infer.py`](examples/python/tensorrt_infer.py) | TensorRT with a dynamic batch, zero-copy input via `set_tensor_address` |
-| [`examples/python/keypoint_crops.py`](examples/python/keypoint_crops.py) | Two-stage pipeline with aligned crops |
-| [`crates/camtensor/examples/basic.rs`](crates/camtensor/examples/basic.rs) | Rust consumer |
-| [`examples/c/consumer.c`](examples/c/consumer.c) | C consumer |
+| [`examples/python/quickstart.py`](https://github.com/AdalbertoZambrini/camtensor/blob/main/examples/python/quickstart.py) | Stream to PyTorch (GPU) or NumPy |
+| [`examples/python/onnxruntime_iobinding.py`](https://github.com/AdalbertoZambrini/camtensor/blob/main/examples/python/onnxruntime_iobinding.py) | ONNX Runtime CUDA with IOBinding: the model reads camtensor's buffer directly |
+| [`examples/python/tensorrt_infer.py`](https://github.com/AdalbertoZambrini/camtensor/blob/main/examples/python/tensorrt_infer.py) | TensorRT with a dynamic batch, zero-copy input via `set_tensor_address` |
+| [`examples/python/keypoint_crops.py`](https://github.com/AdalbertoZambrini/camtensor/blob/main/examples/python/keypoint_crops.py) | Two-stage pipeline with aligned crops |
+| [`crates/camtensor/examples/basic.rs`](https://github.com/AdalbertoZambrini/camtensor/blob/main/crates/camtensor/examples/basic.rs) | Rust consumer |
+| [`examples/c/consumer.c`](https://github.com/AdalbertoZambrini/camtensor/blob/main/examples/c/consumer.c) | C consumer |
 
 ## Repository layout
 
@@ -207,7 +207,7 @@ curl localhost:7070/v1/stats
 | `camtensor` | Engine: streams, batching, crops, stats |
 | `camtensor-py`, `camtensor-capi`, `camtensor-service`, `camtensor-client`, `camtensor-cli` | Interfaces |
 
-See [docs/python.md](docs/python.md) for the Python API, [docs/architecture.md](docs/architecture.md) for the design and [docs/testing.md](docs/testing.md) for test media and camera simulation.
+See [docs/python.md](https://github.com/AdalbertoZambrini/camtensor/blob/main/docs/python.md) for the Python API, [docs/architecture.md](https://github.com/AdalbertoZambrini/camtensor/blob/main/docs/architecture.md) for the design and [docs/testing.md](https://github.com/AdalbertoZambrini/camtensor/blob/main/docs/testing.md) for test media and camera simulation.
 
 ## Development
 
