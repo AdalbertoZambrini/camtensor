@@ -1,7 +1,9 @@
 name: Release
 
 # Push a tag `v*` to build wheels for Linux/Windows (x86_64 + arm64), publish
-# them to PyPI (trusted publishing) and publish the crates to crates.io.
+# them to PyPI (trusted publishing), publish the crates to crates.io, push the
+# Docker image and create a GitHub Release with the CLI and C library binaries.
+# A manual run builds everything and publishes only when `publish` is set.
 on:
   push:
     tags: ["v*"]
@@ -137,6 +139,72 @@ jobs:
                    camtensor-service camtensor-cli; do
             publish "$c" || exit 1
           done
+
+  binaries:
+    name: binaries ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 keeps the glibc requirement at 2.35.
+          - { os: ubuntu-22.04, platform: linux-x64 }
+          - { os: ubuntu-22.04-arm, platform: linux-arm64 }
+          - { os: windows-latest, platform: windows-x64 }
+          - { os: windows-11-arm, platform: windows-arm64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      # Static CRT on Windows: no Visual C++ redistributable needed.
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'windows') && '-C target-feature=+crt-static' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the tag matches the crate version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != version $v"; exit 1; }
+      - run: cargo build --release --locked -p camtensor-cli -p camtensor-capi
+      - name: Package
+        shell: bash
+        run: |
+          v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          scripts/release/package.sh "v$v" ${{ matrix.platform }}
+          ./target/release/camtensor${{ startsWith(matrix.os, 'windows') && '.exe' || '' }} caps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.platform }}
+          path: dist/camtensor-*
+
+  github-release:
+    name: GitHub Release
+    needs: [binaries]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist && sha256sum camtensor-* > SHA256SUMS.txt && cd ..
+          v=${GITHUB_REF_NAME#v}
+          {
+            echo 'Install: `pip install camtensor` · `cargo install camtensor-cli` · `docker pull ghcr.io/${{ github.repository_owner }}/camtensor:'"$v"'`'
+            echo
+            echo 'The archives below hold the `camtensor` CLI and the C library. RTSP needs nothing else; video files and webcams need FFmpeg 6–8 shared libraries (see README.txt inside).'
+            echo
+            # This version's section of CHANGELOG.md.
+            awk -v h="## [$v]" 'index($0, "## [") == 1 {on = index($0, h) == 1; next} on' CHANGELOG.md
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --title "camtensor $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
 
   docker:
     name: Docker image (ghcr.io)
