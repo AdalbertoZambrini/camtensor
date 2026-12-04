@@ -42,21 +42,40 @@ mod device;
 mod engine;
 #[cfg(feature = "ffmpeg")]
 mod filesrc;
+mod image_stats;
 mod mediamtx;
+mod metadata;
+pub mod metadata_ws;
+#[cfg(feature = "mqtt")]
+mod mqtt;
+mod nvtx;
 mod output;
+pub mod profile;
+mod record;
 mod stats;
 mod stream;
 mod tensor;
+pub mod track;
 
 pub use camtensor_core::{
-    self as core, Affine2, Backpressure, BatchConfig, Codec, ColorOrder, DType, DecoderPref,
-    Device, EngineConfig, Error, Frame, FrameMeta, GatingConfig, GatingMode, Interp, Layout,
-    MediaMtxConfig, Normalize, OutputConfig, PlaybackConfig, Region, ResizeMode, Result, Roi,
-    StreamConfig, TensorDesc, TensorSpec, Transport,
+    self as core, Affine2, Backpressure, BatchConfig, Codec, ColorOrder, Coords, DType, DecodeSize,
+    DecoderPref, Detection, Device, EngineConfig, Error, Frame, FrameMeta, GatingConfig,
+    GatingMode, Interp, Keypoint, Layout, MediaMtxConfig, MetadataConfig, MetadataMessage,
+    MqttConfig, Normalize, ObjectMeta, OutputConfig, PlaybackConfig, RecordConfig, RecordTriggers,
+    Region, ResizeMode, Result, Roi, StreamConfig, StreamRecordConfig, TensorDesc, TensorSpec,
+    TlsConfig, Transport,
 };
+/// ONVIF discovery and stream URI resolution (see [`discover_onvif`] and
+/// `onvif://` stream URLs).
+pub use camtensor_ingest::onvif;
 pub use engine::{Engine, SnapshotOptions, Subscription};
+pub use image_stats::ImageStats;
+pub use metadata::{MetadataReceiver, PublishOptions, Published};
+pub use metadata_ws::MetadataServerOptions;
 pub use output::OutputStats;
-pub use stats::{EngineStats, StreamStats};
+pub use profile::{Latency, StageLatencies};
+pub use record::{ClipFile, ClipHandle, ClipInfo};
+pub use stats::{EngineStats, MetadataStats, StreamStats};
 pub use tensor::{AlignedBuf, Batch, BatchItem, Tensor, TensorStorage};
 
 /// Version of the camtensor crate.
@@ -70,12 +89,27 @@ pub fn list_capture_devices(backend: Option<&str>) -> Result<Vec<(String, String
     capture::list_devices(backend)
 }
 
+/// Finds ONVIF cameras with one WS-Discovery probe (blocking for
+/// `opts.timeout`); with credentials, also reads every device's
+/// information, profiles and RTSP URIs. Use a profile as
+/// `onvif://user:pass@<address>/?profile=<token>`.
+///
+/// Must not be called from inside a tokio runtime; use
+/// [`onvif::discover`] there.
+pub fn discover_onvif(opts: &onvif::DiscoverOptions) -> Result<Vec<onvif::OnvifDevice>> {
+    let rt =
+        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io)?;
+    rt.block_on(onvif::discover(opts)).map_err(Error::Io)
+}
+
 /// Reports which optional backends are usable on this machine.
 pub fn capabilities() -> Capabilities {
     Capabilities {
         cuda: cfg!(feature = "cuda") && cuda_available(),
         ffmpeg: cfg!(feature = "ffmpeg"),
         jpeg: cfg!(feature = "jpeg"),
+        tls: cfg!(feature = "tls"),
+        mqtt: cfg!(feature = "mqtt"),
     }
 }
 
@@ -98,4 +132,8 @@ pub struct Capabilities {
     pub ffmpeg: bool,
     /// Pure-Rust MJPEG decoder compiled in.
     pub jpeg: bool,
+    /// RTSPS (`rtsps://`) support compiled in.
+    pub tls: bool,
+    /// MQTT metadata publishing compiled in.
+    pub mqtt: bool,
 }

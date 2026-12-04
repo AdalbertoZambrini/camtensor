@@ -76,13 +76,20 @@ impl Encoder {
 
     /// Encodes one row. `ch[c]` holds at least `w` values for every channel
     /// `c < self.c`; `dst[k]` is exactly `row_bytes()` long for every
-    /// `k < dst_count()`.
-    pub fn encode(&self, ch: &[Vec<f32>; 3], s: &mut EncScratch, dst: &mut [&mut [u8]]) {
+    /// `k < dst_count()`. `AVX2` selects the explicit kernels (only true when
+    /// [`crate::simd::avx2_enabled`]).
+    #[inline(always)]
+    pub fn encode<const AVX2: bool>(
+        &self,
+        ch: &[Vec<f32>; 3],
+        s: &mut EncScratch,
+        dst: &mut [&mut [u8]],
+    ) {
         let w = self.w;
         match self.layout {
             Layout::Nchw => {
                 for (c, d) in dst.iter_mut().enumerate().take(self.c) {
-                    write(
+                    write::<AVX2>(
                         self.dtype,
                         &ch[c][..w],
                         self.a[c],
@@ -97,14 +104,15 @@ impl Encoder {
                 let n = w * self.c;
                 let tmp = &mut s.inter[..n];
                 interleave(ch, self.c, &self.a, &self.b, tmp);
-                write(self.dtype, tmp, 1.0, 0.0, &mut s.norm, &mut s.f16s, dst[0]);
+                write::<AVX2>(self.dtype, tmp, 1.0, 0.0, &mut s.norm, &mut s.f16s, dst[0]);
             }
         }
     }
 }
 
 /// Writes `src * a + b` as `dtype` elements into `dst`.
-fn write(
+#[inline(always)]
+fn write<const AVX2: bool>(
     dtype: DType,
     src: &[f32],
     a: f32,
@@ -113,6 +121,20 @@ fn write(
     f16s: &mut [f16],
     dst: &mut [u8],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 {
+        use crate::simd::avx2;
+        // SAFETY: `AVX2` is only set after runtime detection of AVX2 and
+        // F16C; the kernels check their slice bounds.
+        unsafe {
+            match dtype {
+                DType::F32 => avx2::write_f32(src, a, b, dst),
+                DType::F16 => avx2::write_f16(src, a, b, dst),
+                DType::U8 => avx2::write_u8(src, a, b, dst),
+            }
+        }
+        return;
+    }
     match dtype {
         DType::F32 => {
             for (d, &v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
@@ -142,6 +164,7 @@ fn write(
 }
 
 /// `out[x * c + k] = ch[k][x] * a[k] + b[k]`.
+#[inline(always)]
 fn interleave(ch: &[Vec<f32>; 3], c: usize, a: &[f32; 3], b: &[f32; 3], out: &mut [f32]) {
     match c {
         1 => {

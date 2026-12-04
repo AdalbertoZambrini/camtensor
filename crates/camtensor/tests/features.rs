@@ -1,4 +1,4 @@
-//! File sources, regions of interest and JPEG snapshots.
+//! File sources, regions of interest, JPEG snapshots and decode-time scaling.
 //!
 //! Clips are generated with FFmpeg into a temp dir; tests skip when FFmpeg
 //! (CLI or shared libraries) is not available.
@@ -8,9 +8,11 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use std::collections::HashMap;
+
 use camtensor::{
-    DType, Device, Engine, EngineConfig, Layout, OutputConfig, PlaybackConfig, Region, ResizeMode,
-    SnapshotOptions, StreamConfig, TensorSpec,
+    DType, DecodeSize, Device, Engine, EngineConfig, Layout, OutputConfig, PlaybackConfig, Region,
+    ResizeMode, SnapshotOptions, StreamConfig, TensorSpec,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -306,6 +308,141 @@ fn region_of_interest_and_snapshots() {
         )
         .is_err()
     );
+    e.shutdown();
+}
+
+/// Decode-time scaling on NVDEC: `auto` decodes 1080p at 960x540 (half size) for a
+/// 640x640 letterbox output, a bounding box shrinks kept frames, and every
+/// coordinate users see (metadata, `to_source`, crops, snapshots) stays in
+/// original camera pixels.
+#[test]
+fn decode_time_scaling_keeps_source_coordinates() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    if !camtensor::capabilities().cuda {
+        eprintln!("skipped: no CUDA/NVDEC");
+        return;
+    }
+    let Some(ff) = ffmpeg() else {
+        eprintln!("skipped: ffmpeg not found");
+        return;
+    };
+    let path = clip(
+        &ff,
+        "scale.mp4",
+        "1920x1080",
+        12,
+        &["-c:v", "libx264", "-g", "6", "-bf", "0", "-pix_fmt", "yuv420p"],
+    )
+    .or_else(|| {
+        clip(
+            &ff,
+            "scale.mkv",
+            "1920x1080",
+            12,
+            &["-c:v", "mjpeg", "-q:v", "3", "-pix_fmt", "yuvj420p"],
+        )
+    })
+    .expect("mjpeg encoder");
+    let mut cfg = EngineConfig { device: Device::Cuda(0), ..Default::default() };
+    let mut det = out_cfg(640, 640);
+    det.keep_frame = false;
+    cfg.outputs.insert("det".into(), det);
+    cfg.outputs.insert("keep".into(), out_cfg(320, 320));
+    for (id, size, output) in [
+        ("auto", DecodeSize::Auto, "det"),
+        ("full", DecodeSize::Full, "det"),
+        ("box", "960x960".parse().unwrap(), "keep"),
+        ("keepfull", DecodeSize::Auto, "keep"), // keep_frame: auto stays full
+    ] {
+        let mut s = StreamConfig::new(id, file_url(&path), &[output]);
+        s.playback = PlaybackConfig { realtime: false, looped: false };
+        s.decode_size = Some(size);
+        s.decoder = Some(camtensor::DecoderPref::Nvdec);
+        cfg.streams.push(s);
+    }
+    let e = Engine::new(cfg).unwrap();
+    // First items of each stream, by pts.
+    let mut items: HashMap<(String, i64), (camtensor::BatchItem, Vec<u8>)> = HashMap::new();
+    let mut last = Instant::now();
+    while last.elapsed() < Duration::from_secs(3) {
+        for o in ["det", "keep"] {
+            if let Ok(Some(b)) = e.try_recv(o) {
+                last = Instant::now();
+                for (i, it) in b.items().iter().enumerate() {
+                    if it.valid && it.meta.pts < 3 * 3600 {
+                        let px = e.to_host_vec(&b.tensor().narrow(i, 1).unwrap()).unwrap();
+                        items
+                            .insert((it.meta.stream_id.to_string(), it.meta.pts), (it.clone(), px));
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let stats = e.stats();
+    let dec = |id: &str| {
+        let s = stats.streams.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(s.decoder.as_deref(), Some("nvdec"), "{s:?}");
+        assert_eq!((s.width, s.height), (1920, 1080));
+        (s.decode_width, s.decode_height)
+    };
+    assert_eq!(dec("auto"), (960, 540), "auto stops at half size");
+    assert_eq!(dec("full"), (1920, 1080));
+    assert_eq!(dec("box"), (960, 540));
+    assert_eq!(dec("keepfull"), (1920, 1080));
+
+    let pts = items.keys().filter(|(s, _)| s == "auto").map(|(_, p)| *p).min().expect("frames");
+    let get = |id: &str| items.get(&(id.to_string(), pts)).unwrap_or_else(|| panic!("{id} {pts}"));
+    let ((a, ta), (f, tf)) = (get("auto"), get("full"));
+    for it in [a, f] {
+        assert_eq!((it.meta.src_width, it.meta.src_height), (1920, 1080));
+    }
+    for (p, q) in a.meta.transform.0.iter().zip(f.meta.transform.0.iter()) {
+        assert!((p - q).abs() < 1e-5, "{:?} vs {:?}", a.meta.transform, f.meta.transform);
+    }
+    // A detection box maps to the same source box, and back.
+    let b = [100.0, 150.0, 420.0, 470.5];
+    let (sa, sf) = (a.meta.box_to_source(b), f.meta.box_to_source(b));
+    for k in 0..4 {
+        assert!((sa[k] - sf[k]).abs() < 0.05, "{sa:?} vs {sf:?}");
+    }
+    assert!((sa[0] - 300.0).abs() < 0.05 && (sa[1] - (150.0 - 140.0) * 3.0).abs() < 0.05);
+    let (x, y) = a.meta.transform.apply(sa[2], sa[3]);
+    assert!((x - b[2]).abs() < 1e-3 && (y - b[3]).abs() < 1e-3);
+    // Same picture (testsrc2 has sharp edges, so only a loose bound here;
+    // the decoder tests check smooth content tightly).
+    let mean =
+        ta.iter().zip(tf.iter()).map(|(p, q)| (*p as i32 - *q as i32).abs() as f64).sum::<f64>()
+            / ta.len() as f64;
+    assert!(mean < 8.0, "auto vs full tensor mean abs diff {mean}");
+
+    // Kept frames: scaled ones carry the original size; crops and
+    // snapshots take original coordinates.
+    let ((k, _), (kf, _)) = (get("box"), get("keepfull"));
+    let (fk, ffull) = (k.frame.as_ref().unwrap(), kf.frame.as_ref().unwrap());
+    assert_eq!((fk.desc.width, fk.desc.height, fk.scaled_from), (960, 540, Some((1920, 1080))));
+    assert_eq!(ffull.scaled_from, None);
+    assert_eq!((k.meta.src_width, k.meta.src_height), (1920, 1080));
+    let spec = TensorSpec {
+        width: 96,
+        height: 64,
+        dtype: DType::U8,
+        layout: Layout::Nhwc,
+        resize: ResizeMode::Stretch,
+        ..Default::default()
+    };
+    let roi = [camtensor::Roi::Box { x: 1152.0, y: 216.0, w: 576.0, h: 384.0 }];
+    let ck = e.to_host_vec(&e.crop(fk, &roi, &spec, None).unwrap()).unwrap();
+    let cf = e.to_host_vec(&e.crop(ffull, &roi, &spec, None).unwrap()).unwrap();
+    let mean = ck.iter().zip(&cf).map(|(p, q)| (*p as i32 - *q as i32).abs() as f64).sum::<f64>()
+        / ck.len() as f64;
+    assert!(mean < 8.0, "crop from scaled vs full frame: mean abs diff {mean}");
+    let jpeg = e.snapshot(fk, &SnapshotOptions::default()).unwrap();
+    assert_eq!(jpeg_size(&jpeg), Some((960, 540)), "decoded resolution, not up-sampled");
+    let part = SnapshotOptions { region: Some([960.0, 540.0, 960.0, 540.0]), ..Default::default() };
+    assert_eq!(jpeg_size(&e.snapshot(fk, &part).unwrap()), Some((480, 270)));
+    let sized = SnapshotOptions { width: Some(1920), ..Default::default() };
+    assert_eq!(jpeg_size(&e.snapshot(fk, &sized).unwrap()), Some((1920, 1080)));
     e.shutdown();
 }
 

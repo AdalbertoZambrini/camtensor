@@ -21,11 +21,19 @@ import asyncio as _asyncio
 from ._camtensor import (  # noqa: F401
     Batch,
     BatchIterator,
+    Clip,
     Frame,
     Item,
+    MetadataSubscription,
+    RemoteBatch,
+    ServiceClient,
     Tensor,
+    Track,
+    Tracker,
+    TrackResult,
     __version__,
     capabilities,
+    discover_onvif,
     list_devices,
     version,
 )
@@ -83,16 +91,37 @@ KEYPOINT_TEMPLATE_112 = (
     (70.7299, 92.2041),
 )
 
+#: Optional integrations, imported on first attribute access so that
+#: ``import camtensor`` never pulls in their (optional) dependencies.
+_LAZY_SUBMODULES = ("supervision", "ultralytics")
+
+
+def __getattr__(name):
+    if name in _LAZY_SUBMODULES:
+        import importlib
+
+        return importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "KEYPOINT_TEMPLATE_112",
     "Batch",
     "BatchIterator",
+    "Clip",
     "Engine",
     "Frame",
     "Item",
+    "MetadataSubscription",
+    "RemoteBatch",
+    "ServiceClient",
     "Tensor",
+    "Track",
+    "TrackResult",
+    "Tracker",
     "__version__",
     "capabilities",
+    "discover_onvif",
     "list_devices",
     "version",
 ]

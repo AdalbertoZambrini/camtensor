@@ -39,7 +39,9 @@ Scripts that produce `docs/assets/demo.gif` and `docs/assets/demo-terminal.gif`.
 ## Terminal (`demo-terminal.gif`)
 
 Start MediaMTX and publish one clip as `rtsp://127.0.0.1:8554/cam01`, for
-example with `ffmpeg -re -stream_loop -1 -i cam10.mp4 -c copy -f rtsp rtsp://127.0.0.1:8554/cam01`. Then:
+example with `ffmpeg -re -stream_loop -1 -i clip.mp4 -c copy -f rtsp rtsp://127.0.0.1:8554/cam01`.
+The published GIF uses the clip from [docs/benchmarks.md](../../docs/benchmarks.md),
+re-encoded without B-frames as an IP camera sends it (6 Mbit/s, GOP 2 s). Then:
 
 ```bash
 python scripts/demo/terminal_cast.py --camtensor /path/to/camtensor --url rtsp://127.0.0.1:8554/cam01 --out demo-terminal.gif

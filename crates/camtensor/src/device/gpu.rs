@@ -2,8 +2,11 @@
 
 use std::sync::Arc;
 
+use parking_lot::Mutex;
+
 use crate::output::Fence;
 use camtensor_core::{Affine2, Device, Error, Frame, FrameData, Result, TensorSpec};
+use camtensor_cuda::nvdec::LentSurface;
 use camtensor_cuda::{
     BufferPool, CudaDevice, CudaEvent, CudaStream, DeviceBuffer, Preprocessor, SampleItem,
     SourceImage,
@@ -65,7 +68,22 @@ impl Gpu {
             stream: CudaStream::new(&self.device)?,
             upload_pool: None,
             scratch: None,
+            events: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+}
+
+/// Recycled CUDA events of a worker (one per in-flight image).
+type EventPool = Arc<Mutex<Vec<CudaEvent>>>;
+
+/// Events retained per worker; more in flight are created and destroyed.
+const MAX_POOLED_EVENTS: usize = 64;
+
+/// The NVDEC surface lent as `frame`'s memory, if any.
+fn lent_surface(frame: &Frame) -> Option<&LentSurface> {
+    match &frame.data {
+        FrameData::Device(m) => m.as_any().downcast_ref::<LentSurface>(),
+        FrameData::Host(_) => None,
     }
 }
 
@@ -76,6 +94,7 @@ pub(crate) struct Worker {
     stream: CudaStream,
     upload_pool: Option<BufferPool>,
     scratch: Option<DeviceBuffer>,
+    events: EventPool,
 }
 
 impl Worker {
@@ -88,7 +107,12 @@ impl Worker {
         }
         let buf = self.upload_pool.as_ref().expect("pool").get()?;
         self.stream.upload(&buf, 0, &bytes[..need])?;
-        Ok(Frame { desc: frame.desc, data: FrameData::Device(buf), pts: frame.pts })
+        Ok(Frame {
+            desc: frame.desc,
+            data: FrameData::Device(buf),
+            pts: frame.pts,
+            scaled_from: frame.scaled_from,
+        })
     }
 
     /// Preprocesses `frame` (device memory) into each `(sampling, addr)`
@@ -110,6 +134,13 @@ impl Worker {
         };
         let src = SourceImage::from_frame(&frame)?;
         let img = spec.image_bytes();
+        // A surface lent by NVDEC: wait (on the GPU) for its post-processing
+        // and tell the decoder when our reads are done; the decoder unmaps
+        // it, so the fence must not keep the frame.
+        let lent = lent_surface(&frame);
+        if let Some(s) = lent {
+            s.wait_ready(&self.stream)?;
+        }
         match out_device {
             Device::Cuda(_) => {
                 let samples: Vec<SampleItem> = items
@@ -120,17 +151,32 @@ impl Worker {
                 // `img` bytes inside a live device buffer on this device; the
                 // source frame is kept alive by the returned fence until the
                 // kernel has finished.
-                unsafe { self.pre.preprocess(&self.stream, &src, &samples, spec)? };
+                let launched = unsafe { self.pre.preprocess(&self.stream, &src, &samples, spec) };
+                // Record the use even after a failed (possibly partial) launch.
+                if let Some(s) = lent {
+                    s.record_use(&self.stream)?;
+                }
+                launched?;
                 // No host wait here: record an event and let the consumer wait
-                // once per batch. The fence owns the source frame so its
-                // buffer cannot be recycled while the kernel reads it.
-                let event = CudaEvent::new(&self.device, false)?;
+                // once per batch. The fence owns the source frame (unless
+                // lent) so its buffer cannot be recycled while the kernel
+                // reads it. Events are recycled through the worker's pool.
+                let event = match self.events.lock().pop() {
+                    Some(e) => e,
+                    None => CudaEvent::new(&self.device, false)?,
+                };
                 event.record(&self.stream)?;
+                let keep = if lent.is_some() { None } else { Some(frame) };
+                let pool = self.events.clone();
                 Ok(Some(Box::new(move || {
                     if let Err(e) = event.synchronize() {
                         tracing::error!("cuda event wait failed: {e}");
                     }
-                    drop(frame);
+                    drop(keep);
+                    let mut p = pool.lock();
+                    if p.len() < MAX_POOLED_EVENTS {
+                        p.push(event);
+                    }
                 })))
             }
             _ => {
@@ -140,7 +186,15 @@ impl Worker {
                 }
                 let scratch = self.scratch.as_ref().expect("scratch");
                 let samplings: Vec<Affine2> = items.iter().map(|(s, _)| *s).collect();
-                self.pre.preprocess_into(&self.stream, &src, &samplings, scratch, 0, spec)?;
+                if let Err(e) =
+                    self.pre.preprocess_into(&self.stream, &src, &samplings, scratch, 0, spec)
+                {
+                    // A partial launch may still read a lent surface.
+                    if lent.is_some() {
+                        let _ = self.stream.synchronize();
+                    }
+                    return Err(e);
+                }
                 for (i, (_, addr)) in items.iter().enumerate() {
                     // SAFETY: `addr` is a reserved host slot of `img` bytes;
                     // the scratch range is inside the allocation; we
@@ -153,11 +207,42 @@ impl Worker {
                         )?
                     };
                 }
+                if let Some(s) = lent {
+                    s.record_use(&self.stream)?;
+                }
                 // Host destinations and the shared scratch buffer: wait here.
                 self.stream.synchronize()?;
                 Ok(None)
             }
         }
+    }
+
+    /// Image statistics (sharpness, brightness, contrast) of `n` images at
+    /// device address `src`; 4 floats per image.
+    pub(crate) fn image_stats(
+        &mut self,
+        src: u64,
+        n: usize,
+        input: &camtensor_cuda::StatsInput,
+    ) -> Result<Vec<f32>> {
+        let kernel = camtensor_cuda::ImageStatsKernel::get(&self.device)?;
+        let mut out = vec![0f32; n * camtensor_cuda::STATS_PER_IMAGE];
+        let buf = DeviceBuffer::alloc(&self.device, (out.len() * 4).max(4))?;
+        // SAFETY: the caller guarantees `src` addresses `n` images of
+        // `input.image_bytes()` bytes in a live device tensor; `buf` holds
+        // the output and lives until the stream is synchronised below.
+        unsafe { kernel.launch(&self.stream, src, n, input, buf.device_ptr())? };
+        // SAFETY: `out` has exactly `buf`'s used size and outlives the copy
+        // (synchronised before returning).
+        unsafe {
+            self.stream.memcpy_dtoh_async(
+                out.as_mut_ptr() as *mut u8,
+                buf.device_ptr(),
+                out.len() * 4,
+            )?
+        };
+        self.stream.synchronize()?;
+        Ok(out)
     }
 
     /// Copies device memory at `src` into `dst`.

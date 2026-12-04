@@ -235,6 +235,7 @@ pub fn packet(codec: Codec, data: Vec<u8>, pts: i64, keyframe: bool, seq: u64) -
         seq,
         recv_time_ns: 0,
         capture_time_ns: None,
+        rtp_timestamp: None,
         loss: false,
     }
 }

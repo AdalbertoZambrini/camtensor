@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::geometry::Affine2;
+
 /// Pixel formats produced by camtensor decoders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -165,6 +167,38 @@ mod tests {
         assert_eq!(FrameDesc::packed(4, 4, PixelFormat::Yuv444p, c).byte_len(), 48);
         assert_eq!(FrameDesc::packed(4, 4, PixelFormat::Rgb24, c).byte_len(), 48);
     }
+
+    fn frame(w: u32, h: u32, scaled_from: Option<(u32, u32)>) -> Frame {
+        let desc = FrameDesc::packed(w, h, PixelFormat::Nv12, ColorSpec::default());
+        Frame { desc, data: FrameData::Host(Default::default()), pts: 0, scaled_from }
+    }
+
+    #[test]
+    fn decode_scale_composes_into_source_transforms() {
+        use crate::tensor::ResizeMode;
+        let full = frame(1920, 1080, None);
+        assert_eq!(full.source_size(), (1920, 1080));
+        assert_eq!(full.frame_from_source(), Affine2::IDENTITY);
+        let scaled = frame(640, 360, Some((1920, 1080)));
+        assert_eq!(scaled.source_size(), (1920, 1080));
+        // Plan on the decoded frame, composed with the decode scale, equals
+        // the plan on the original picture.
+        let on_frame = Affine2::fit(640.0, 360.0, 640.0, 640.0, ResizeMode::Letterbox);
+        let composed = on_frame.compose(&scaled.frame_from_source());
+        let direct = Affine2::fit(1920.0, 1080.0, 640.0, 640.0, ResizeMode::Letterbox);
+        for (a, b) in composed.0.iter().zip(direct.0.iter()) {
+            assert!((a - b).abs() < 1e-6, "{composed:?} vs {direct:?}");
+        }
+        // Round trip source -> frame -> source.
+        let (x, y) = scaled.frame_from_source().apply(1234.5, 777.25);
+        assert!((x - 411.5).abs() < 1e-3 && (y - 259.0833).abs() < 1e-3);
+        let (bx, by) = scaled.source_from_frame().apply(x, y);
+        assert!((bx - 1234.5).abs() < 1e-2 && (by - 777.25).abs() < 1e-2);
+        // Non-uniform even rounding (1138x640 of 1920x1080) stays exact.
+        let odd = frame(1138, 640, Some((1920, 1080)));
+        let (x, y) = odd.frame_from_source().apply(1920.0, 1080.0);
+        assert!((x - 1138.0).abs() < 1e-3 && (y - 640.0).abs() < 1e-3);
+    }
 }
 
 /// Device (GPU) memory owned by some backend. Implemented by
@@ -202,9 +236,49 @@ pub struct Frame {
     pub data: FrameData,
     /// Presentation timestamp (90 kHz) of the packet that produced it.
     pub pts: i64,
+    /// Size of the original picture when the decoder scaled it down
+    /// (decode-time scaling, [`crate::DecodeSize`]); `None` when the frame
+    /// has the source resolution. Coordinates given to or returned by the
+    /// engine (crops, snapshots, `FrameMeta`) are in original pixels.
+    pub scaled_from: Option<(u32, u32)>,
 }
 
 impl Frame {
+    /// Size of the original (camera) picture: [`Frame::scaled_from`], or
+    /// the frame's own size.
+    pub fn source_size(&self) -> (u32, u32) {
+        self.scaled_from.unwrap_or((self.desc.width, self.desc.height))
+    }
+
+    /// Continuous transform from original picture pixels to this frame's
+    /// pixels (identity unless the decoder scaled the picture).
+    pub fn frame_from_source(&self) -> Affine2 {
+        match self.scaled_from {
+            Some((w, h)) if w > 0 && h > 0 => Affine2::scale_translate(
+                self.desc.width as f32 / w as f32,
+                self.desc.height as f32 / h as f32,
+                0.0,
+                0.0,
+            ),
+            _ => Affine2::IDENTITY,
+        }
+    }
+
+    /// Inverse of [`Frame::frame_from_source`].
+    pub fn source_from_frame(&self) -> Affine2 {
+        match self.scaled_from {
+            Some((w, h)) if self.desc.width > 0 && self.desc.height > 0 => {
+                Affine2::scale_translate(
+                    w as f32 / self.desc.width as f32,
+                    h as f32 / self.desc.height as f32,
+                    0.0,
+                    0.0,
+                )
+            }
+            _ => Affine2::IDENTITY,
+        }
+    }
+
     /// Host bytes if the frame lives in host memory.
     pub fn host_bytes(&self) -> Option<&[u8]> {
         match &self.data {

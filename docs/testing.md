@@ -256,6 +256,38 @@ host networking (Linux engine required), mounting `testdata/media` read-only.
 Change files with `CAM1_FILE`..`CAM4_FILE`. A commented `camtensor` service
 is reserved for `camtensor serve`.
 
+## ONVIF and RTSPS tests
+
+No real camera is needed:
+
+- `crates/camtensor-ingest/tests/onvif_mock/` is a mock ONVIF camera: a
+  WS-Discovery responder (unicast UDP) and a SOAP device/Media1/Media2
+  service with WS-Security `PasswordDigest` (checked against a skewed device
+  clock) or HTTP Digest only, `GetServices` or the older `GetCapabilities`,
+  NAT-style internal service addresses and chunked responses.
+  `tests/onvif.rs` covers discovery, profiles and stream URIs over Media2 and
+  Media1, the clock-skew correction, the HTTP Digest fallback, wrong
+  passwords, `onvif://` resolution, and (with MediaMTX) an `onvif://`
+  source that re-resolves its URI after a failed connect and injects the
+  ONVIF credentials into the RTSP URL.
+- `crates/camtensor/tests/rtsps.rs` generates a CA and a server certificate
+  (rcgen), starts MediaMTX with `rtspEncryption: strict` and digest
+  authentication, publishes over RTSPS with FFmpeg (`-tls_verify 0`) and
+  checks that frames arrive and decode with a pinned fingerprint, the private
+  CA and `verify: false`, across a server restart, and that the default roots,
+  a wrong pin and a wrong password are rejected.
+
+To try RTSPS by hand:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -days 30 \
+  -subj "/CN=localhost" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+# mediamtx.yml: rtspEncryption: strict, rtspsAddress: :8322, rtspServerKey/Cert as above
+ffmpeg -re -stream_loop -1 -i cam01.mp4 -c copy -f rtsp -rtsp_transport tcp -tls_verify 0 rtsps://127.0.0.1:8322/cam01
+openssl x509 -in server.crt -noout -fingerprint -sha256
+cargo run -p camtensor-ingest --example probe -- rtsps://127.0.0.1:8322/cam01 --fingerprint=<sha256>
+```
+
 ## Codec support through MediaMTX v1.21.4
 
 Verified on Windows 11 with MediaMTX v1.21.4 and an ffmpeg 2026-11 build:

@@ -14,7 +14,8 @@ name = "camtensor_c"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
-default = ["cuda", "ffmpeg", "jpeg"]
+default = ["cuda", "ffmpeg", "jpeg", "tls"]
+tls = ["camtensor/tls"]
 cuda = ["camtensor/cuda"]
 ffmpeg = ["camtensor/ffmpeg"]
 jpeg = ["camtensor/jpeg"]

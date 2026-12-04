@@ -11,7 +11,7 @@ Quick start
   camtensor caps
   camtensor probe rtsp://user:pass@camera/stream
   camtensor bench rtsp://camera/stream --streams 16 --dtype f16
-  camtensor serve --config pipeline.yaml
+  camtensor serve --config pipeline.yaml --token-file token.txt
 
 Requirements
   RTSP cameras need nothing else. NVIDIA decoding and preprocessing use the

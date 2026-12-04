@@ -169,6 +169,7 @@ fn run(
                 seq,
                 recv_time_ns: recv,
                 capture_time_ns: None,
+                rtp_timestamp: None,
                 loss: false,
             }),
         };
@@ -231,7 +232,7 @@ fn to_frame(data: &[u8], r: RawVideoInfo, pts: i64) -> Option<Frame> {
             out.copy_from_slice(&data[..n]);
         }
     }
-    Some(Frame { desc, data: FrameData::Host(Arc::new(out)), pts })
+    Some(Frame { desc, data: FrameData::Host(Arc::new(out)), pts, scaled_from: None })
 }
 
 #[cfg(test)]

@@ -11,7 +11,8 @@ use parking_lot::Mutex;
 use camtensor_bitstream::gate::{Gate, GateState};
 use camtensor_core::time::now_ns;
 use camtensor_core::{
-    DecoderPref, EncodedPacket, Error, Frame, FrameMeta, Result, StreamConfig, StreamParams,
+    DecodePolicy, DecodeSize, DecoderPref, EncodedPacket, Error, Frame, FrameMeta, Result,
+    StreamConfig, StreamParams,
 };
 use camtensor_decode::{Decoder, DecoderOptions};
 use camtensor_ingest::{RtspSource, SourceConfig, SourceEvent, SourceHandle};
@@ -38,7 +39,9 @@ impl Source {
 }
 
 use crate::device::{Backend, WorkerCtx};
-use crate::output::Output;
+use crate::output::{Output, Written};
+use crate::profile::{FrameTimes, ItemProbe, Stage, Stages, mono_ns};
+use crate::record::Recorder;
 use crate::stats::{StreamStats, redact_url};
 
 /// Capacity of the packet channel between the async source and the decode
@@ -69,6 +72,9 @@ struct Info {
     input_fps: f64,
     decode_fps: f64,
     latency_ms: f64,
+    /// Size of the frames coming out of the decoder (differs from the
+    /// stream size with decode-time scaling).
+    decoded: (u32, u32),
 }
 
 /// State shared between the engine, the source and the decode thread.
@@ -132,6 +138,10 @@ pub(crate) struct StreamShared {
     force_until: AtomicU64,
     stop: AtomicBool,
     device: camtensor_core::Device,
+    /// Per-stage latency histograms of this stream.
+    pub(crate) profile: Arc<Stages>,
+    /// Event recording (pre-event buffer, active clip).
+    pub(crate) recorder: Arc<Recorder>,
 }
 
 impl StreamShared {
@@ -144,6 +154,7 @@ impl StreamShared {
 
     pub(crate) fn stats(&self, source: Option<&Source>) -> StreamStats {
         let c = &self.counters;
+        let rec = self.recorder.stats();
         let info = self.info.lock();
         let (ingest_dropped, reconnects) = match source {
             Some(Source::Rtsp(s)) => {
@@ -160,6 +171,8 @@ impl StreamShared {
             codec: info.params.as_ref().map(|p| p.codec.to_string()),
             width: info.params.as_ref().map_or(0, |p| p.width),
             height: info.params.as_ref().map_or(0, |p| p.height),
+            decode_width: info.decoded.0,
+            decode_height: info.decoded.1,
             decoder: info.decoder.clone(),
             gate: info.gate.to_string(),
             packets: c.packets.load(Ordering::Relaxed),
@@ -173,12 +186,18 @@ impl StreamShared {
             input_fps: info.input_fps,
             decode_fps: info.decode_fps,
             avg_latency_ms: info.latency_ms,
-            last_error: info.last_error.clone(),
+            last_error: info.last_error.as_deref().map(camtensor_core::redact::redact_text),
+            stages: self.profile.snapshot(),
+            record_buffer_bytes: rec.buffer_bytes,
+            record_buffer_packets: rec.buffer_packets,
+            record_buffer_seconds: rec.buffer_seconds,
+            recording: rec.recording,
+            clips: rec.clips,
         }
     }
 
     pub(crate) fn force_active(&self, d: Duration) {
-        let until = now_ns().saturating_add(d.as_nanos() as u64);
+        let until = now_ns().saturating_add(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         self.force_until.fetch_max(until, Ordering::Relaxed);
     }
 }
@@ -225,6 +244,9 @@ struct PacketInfo {
     keyframe: bool,
     recv_time_ns: u64,
     capture_time_ns: Option<u64>,
+    rtp_timestamp: Option<u32>,
+    /// Receive, gate and decoder-call timestamps (monotonic).
+    times: FrameTimes,
 }
 
 struct OutputLink {
@@ -233,13 +255,21 @@ struct OutputLink {
     min_interval: Option<i64>,
 }
 
+/// Engine-wide defaults a stream falls back to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StreamDefaults {
+    pub(crate) decoder: DecoderPref,
+    pub(crate) decode_size: DecodeSize,
+}
+
 /// Starts the source task and the decode thread of a stream.
 pub(crate) fn spawn(
     cfg: StreamConfig,
-    default_decoder: DecoderPref,
+    defaults: StreamDefaults,
     outputs: Vec<Arc<Output>>,
     backend: Backend,
     placement: Placement,
+    recorder: Arc<Recorder>,
     rt: &tokio::runtime::Handle,
 ) -> Result<StreamHandle> {
     cfg.validate()?;
@@ -255,6 +285,8 @@ pub(crate) fn spawn(
         info: Mutex::new(Info { gate: "warmup", ..Default::default() }),
         force_until: AtomicU64::new(0),
         stop: AtomicBool::new(false),
+        profile: Arc::new(Stages::default()),
+        recorder,
     });
     shared.set_weight(DEFAULT_PIXEL_RATE);
     let (tx, rx) = tokio::sync::mpsc::channel(PACKET_QUEUE);
@@ -279,13 +311,19 @@ pub(crate) fn spawn(
             return Err(Error::unavailable("file sources need the `ffmpeg` feature"));
         }
     };
-    let pref = cfg.decoder.unwrap_or(default_decoder);
+    let pref = cfg.decoder.unwrap_or(defaults.decoder);
+    // Resolved once: a stream's outputs and region never change.
+    let decode_size = DecodePolicy::new(
+        cfg.decode_size.unwrap_or(defaults.decode_size),
+        outputs.iter().map(|o| &o.cfg),
+        cfg.region.as_ref(),
+    );
     let thread = {
         let shared = shared.clone();
         std::thread::Builder::new()
             .name(format!("ct-stream-{}", cfg.id))
             .spawn(move || {
-                let mut w = match Worker::new(shared.clone(), pref, outputs, backend) {
+                let mut w = match Worker::new(shared.clone(), pref, decode_size, outputs, backend) {
                     Ok(w) => w,
                     Err(e) => {
                         tracing::error!(stream = %shared.id, "cannot start worker: {e}");
@@ -294,6 +332,8 @@ pub(crate) fn spawn(
                     }
                 };
                 w.run(rx);
+                // Finish the clip being recorded and wait for its files.
+                shared.recorder.shutdown();
             })
             .map_err(Error::Io)?
     };
@@ -303,6 +343,9 @@ pub(crate) fn spawn(
 struct Worker {
     shared: Arc<StreamShared>,
     pref: DecoderPref,
+    decode_size: DecodePolicy,
+    /// NVDEC may lend its surfaces (no output keeps frames).
+    zero_copy: bool,
     backend: Backend,
     ctx: WorkerCtx,
     outputs: Vec<OutputLink>,
@@ -312,6 +355,8 @@ struct Worker {
     pending: VecDeque<PacketInfo>,
     feed: Vec<(EncodedPacket, bool)>,
     consecutive_errors: u32,
+    /// Size of the last decoded frame (mirrored into the stats).
+    decoded: (u32, u32),
     // smoothing
     rate_window: Instant,
     win_packets: u64,
@@ -323,10 +368,15 @@ impl Worker {
     fn new(
         shared: Arc<StreamShared>,
         pref: DecoderPref,
+        decode_size: DecodePolicy,
         outputs: Vec<Arc<Output>>,
         backend: Backend,
     ) -> Result<Self> {
         let ctx = backend.worker()?;
+        // Frames are only read while preprocessing unless an output keeps
+        // them (crops, snapshots): then NVDEC must copy.
+        let zero_copy = !outputs.iter().any(|o| o.cfg.keep_frame)
+            && std::env::var("CAMTENSOR_NVDEC_ZERO_COPY").as_deref() != Ok("0");
         let outputs = outputs
             .into_iter()
             .map(|out| {
@@ -338,6 +388,8 @@ impl Worker {
         Ok(Self {
             shared,
             pref,
+            decode_size,
+            zero_copy,
             backend,
             ctx,
             outputs,
@@ -347,6 +399,7 @@ impl Worker {
             pending: VecDeque::with_capacity(64),
             feed: Vec::with_capacity(64),
             consecutive_errors: 0,
+            decoded: (0, 0),
             rate_window: Instant::now(),
             win_packets: 0,
             win_frames: 0,
@@ -372,6 +425,7 @@ impl Worker {
                     c.connected.store(false, Ordering::Relaxed);
                     c.reconnects.fetch_add(1, Ordering::Relaxed);
                     self.shared.info.lock().last_error = Some(reason);
+                    self.shared.recorder.on_disconnect();
                     // Restart gating: the next session must start at a keyframe.
                     self.gate = None;
                     // Deliver the pictures still held by the decoder (B-frame
@@ -427,6 +481,8 @@ impl Worker {
             // of latency; streams already run in parallel.
             threads: 1,
             surfaces: 8,
+            decode_size: self.decode_size.clone(),
+            zero_copy: self.zero_copy,
         };
         let d = camtensor_decode::open(params, &opts)?;
         tracing::info!(stream = %self.shared.id, decoder = %d.kind(), codec = %params.codec,
@@ -442,6 +498,9 @@ impl Worker {
         c.packets.fetch_add(1, Ordering::Relaxed);
         c.bytes.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
         self.win_packets += 1;
+        // Every packet, before gating: clips must not depend on what the
+        // gate decides to decode. Refcount only, no copy.
+        shared.recorder.push(&pkt);
 
         if self.params.is_none() {
             // Some sources only learn parameters from the first keyframe.
@@ -467,8 +526,15 @@ impl Worker {
         }
         let mut feed = std::mem::take(&mut self.feed);
         feed.clear();
+        let activations = gate.stats().activations;
         gate.push(pkt, now, &mut feed);
         let gate_state = gate.state();
+        if gate.stats().activations > activations
+            && shared.recorder.motion_trigger()
+            && let Err(e) = shared.recorder.trigger(None, None, "motion")
+        {
+            tracing::warn!(stream = %shared.id, "motion clip: {e}");
+        }
         let fed = feed.len() as u64;
         c.decoded_packets.fetch_add(fed, Ordering::Relaxed);
         if fed == 0 {
@@ -484,13 +550,22 @@ impl Worker {
         }
 
         for (p, emit) in feed.drain(..) {
+            let gate_t = mono_ns();
             if emit {
+                let age = now.saturating_sub(p.recv_time_ns);
                 self.pending.push_back(PacketInfo {
                     pts: p.pts,
                     seq: p.seq,
                     keyframe: p.keyframe,
                     recv_time_ns: p.recv_time_ns,
                     capture_time_ns: p.capture_time_ns,
+                    rtp_timestamp: p.rtp_timestamp,
+                    times: FrameTimes {
+                        recv: gate_t.saturating_sub(age),
+                        gate: gate_t,
+                        submitted: gate_t,
+                        decoded: gate_t,
+                    },
                 });
                 while self.pending.len() > 64 {
                     self.pending.pop_front();
@@ -498,9 +573,18 @@ impl Worker {
             }
             let mut frames: Vec<Frame> = Vec::new();
             let res = match self.decoder.as_mut() {
-                Some(d) => d.decode(&p, emit, &mut |f| frames.push(f)),
+                Some(d) => {
+                    let _r = crate::nvtx::range(c"camtensor/decode");
+                    d.decode(&p, emit, &mut |f| frames.push(f))
+                }
                 None => Ok(()),
             };
+            if emit
+                && let Some(last) = self.pending.back_mut()
+                && last.pts == p.pts
+            {
+                last.times.submitted = mono_ns();
+            }
             match res {
                 Ok(()) => self.consecutive_errors = 0,
                 Err(e) => {
@@ -535,12 +619,16 @@ impl Worker {
         c.bytes.fetch_add(raw.frame.desc.byte_len() as u64, Ordering::Relaxed);
         c.decoded_packets.fetch_add(1, Ordering::Relaxed);
         self.win_packets += 1;
+        let t = mono_ns();
+        let age = camtensor_core::time::now_ns().saturating_sub(raw.recv_time_ns);
         self.pending.push_back(PacketInfo {
             pts: raw.frame.pts,
             seq: raw.seq,
             keyframe: true,
             recv_time_ns: raw.recv_time_ns,
             capture_time_ns: None,
+            rtp_timestamp: None,
+            times: FrameTimes { recv: t.saturating_sub(age), gate: t, submitted: t, decoded: t },
         });
         while self.pending.len() > 64 {
             self.pending.pop_front();
@@ -560,14 +648,30 @@ impl Worker {
         {
             return i;
         }
-        PacketInfo { pts, seq: 0, keyframe: false, recv_time_ns: now_ns(), capture_time_ns: None }
+        let t = mono_ns();
+        PacketInfo {
+            pts,
+            seq: 0,
+            keyframe: false,
+            recv_time_ns: now_ns(),
+            capture_time_ns: None,
+            rtp_timestamp: None,
+            times: FrameTimes { recv: t, gate: t, submitted: t, decoded: t },
+        }
     }
 
     fn on_frame(&mut self, frame: Frame) {
         self.shared.counters.frames.fetch_add(1, Ordering::Relaxed);
         self.win_frames += 1;
-        let info = self.take_info(frame.pts);
+        let mut info = self.take_info(frame.pts);
+        info.times.decoded = mono_ns();
+        info.times.record_decode(&self.shared.profile);
         let id = self.shared.id.clone();
+        let decoded = (frame.desc.width, frame.desc.height);
+        if self.decoded != decoded {
+            self.decoded = decoded;
+            self.shared.info.lock().decoded = decoded;
+        }
 
         // With gating, a decoder that reorders (B-frames) may hold an idle
         // keyframe until the next one arrives; deliver fresh frames only.
@@ -613,6 +717,8 @@ impl Worker {
                 frame.clone()
             };
             let spec = *out.spec();
+            // Plans work in decoded-frame pixels; `transform` maps from
+            // original source pixels (decode-time scaling composed in).
             let plan = match self.shared.cfg.region {
                 // Region of interest: the output only sees that part of the
                 // frame; `transform` still maps to full-frame pixels.
@@ -625,31 +731,51 @@ impl Worker {
                 }
                 None => camtensor_preprocess::plan(src.desc.width, src.desc.height, &spec),
             };
+            let (src_w, src_h) = src.source_size();
+            let transform = match src.scaled_from {
+                Some(_) => plan.dst_from_src.compose(&src.frame_from_source()),
+                None => plan.dst_from_src,
+            };
             let keep = out.cfg.keep_frame;
             let ctx = &mut self.ctx;
             let lat = &mut self.latency_ema;
+            let profile = &self.shared.profile;
             let res = out.submit(&id, &self.shared.stop, |slot| {
-                let fence = ctx.write_image(&src, &plan.sampling, &spec, slot, out.device)?;
+                let fence = {
+                    let _r = crate::nvtx::range(c"camtensor/preprocess");
+                    ctx.write_image(&src, &plan.sampling, &spec, slot, out.device)?
+                };
+                let written = mono_ns();
                 let ready = now_ns();
                 let ms = ready.saturating_sub(info.recv_time_ns) as f64 / 1e6;
                 *lat = if *lat == 0.0 { ms } else { *lat * 0.95 + ms * 0.05 };
-                Ok((
-                    FrameMeta {
+                let pre = written.saturating_sub(info.times.decoded);
+                profile.record(Stage::Preprocess, pre);
+                info.times.record_decode(&out.profile);
+                out.profile.record(Stage::Preprocess, pre);
+                Ok(Written {
+                    meta: FrameMeta {
                         stream_id: id.clone(),
                         seq: info.seq,
                         pts: frame.pts,
                         keyframe: info.keyframe,
-                        src_width: src.desc.width,
-                        src_height: src.desc.height,
-                        transform: plan.dst_from_src,
+                        src_width: src_w,
+                        src_height: src_h,
+                        transform,
                         capture_time_ns: info.capture_time_ns,
+                        rtp_timestamp: info.rtp_timestamp,
                         recv_time_ns: info.recv_time_ns,
                         ready_time_ns: ready,
                         dropped_since_last: 0,
                     },
-                    keep.then(|| src.clone()),
+                    frame: keep.then(|| src.clone()),
                     fence,
-                ))
+                    probe: Some(ItemProbe {
+                        stream: profile.clone(),
+                        recv: info.times.recv,
+                        written,
+                    }),
+                })
             });
             if let Err(e) = res
                 && !matches!(e, Error::Closed)

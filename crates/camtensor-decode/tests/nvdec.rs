@@ -10,10 +10,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use camtensor_core::{
-    Affine2, Codec, ColorMatrix, ColorRange, DType, EncodedPacket, Error, Frame, FrameData,
-    FrameDesc, Normalize, PixelFormat, StreamParams, TensorSpec,
+    Affine2, Codec, ColorMatrix, ColorRange, DType, DecodePolicy, DecodeSize, EncodedPacket, Error,
+    Frame, FrameData, FrameDesc, Normalize, OutputConfig, PixelFormat, StreamParams, TensorSpec,
 };
-use camtensor_cuda::{CudaDevice, CudaStream, DeviceBuffer, Preprocessor, SourceImage};
+use camtensor_cuda::nvdec::LentSurface;
+use camtensor_cuda::{CudaDevice, CudaEvent, CudaStream, DeviceBuffer, Preprocessor, SourceImage};
 use camtensor_decode::Decoder;
 use camtensor_decode::nvdec::NvdecDecoder;
 
@@ -173,6 +174,7 @@ fn packet(codec: Codec, data: Vec<u8>, i: usize) -> EncodedPacket {
         seq: i as u64,
         recv_time_ns: 0,
         capture_time_ns: None,
+        rtp_timestamp: None,
         loss: false,
     }
 }
@@ -485,6 +487,457 @@ fn frame_buffers_are_pooled() {
     assert!(ptrs.len() <= 2, "{} distinct buffers", ptrs.len());
 }
 
+fn decode_all_with(codec: Codec, aus: &[Vec<u8>], policy: DecodePolicy) -> Vec<Frame> {
+    let mut dec = NvdecDecoder::open_with(&params(codec), 0, 8, policy).expect("open nvdec");
+    let mut frames = Vec::new();
+    for (i, au) in aus.iter().enumerate() {
+        dec.decode(&packet(codec, au.clone(), i), true, &mut |f| frames.push(f)).expect("decode");
+    }
+    dec.flush(&mut |f| frames.push(f)).expect("flush");
+    frames
+}
+
+fn letterbox_640() -> OutputConfig {
+    OutputConfig {
+        tensor: TensorSpec {
+            width: 640,
+            height: 640,
+            normalize: Normalize::NONE,
+            dtype: DType::F32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Preprocesses `frame` on the GPU the way the engine does: plan in frame
+/// pixels, transform from original pixels. Returns `(transform, rgb)`.
+fn engine_preprocess(frame: &Frame, spec: &TensorSpec) -> (Affine2, Vec<f32>) {
+    let device = CudaDevice::get(0).unwrap();
+    let stream = CudaStream::new(&device).unwrap();
+    let pre = Preprocessor::get(&device).unwrap();
+    let dst_from_frame = Affine2::fit(
+        frame.desc.width as f32,
+        frame.desc.height as f32,
+        spec.width as f32,
+        spec.height as f32,
+        spec.resize,
+    );
+    let s = Affine2::sampling_matrix(&dst_from_frame).unwrap();
+    let out = DeviceBuffer::alloc(&device, spec.image_bytes()).unwrap();
+    pre.preprocess_into(&stream, &SourceImage::from_frame(frame).unwrap(), &[s], &out, 0, spec)
+        .unwrap();
+    stream.synchronize().unwrap();
+    let rgb =
+        out.to_vec().unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    (dst_from_frame.compose(&frame.frame_from_source()), rgb)
+}
+
+/// Decode-time scaling for a 640x640 letterbox output (`auto`: 960x540,
+/// and a 640x640 box: 640x360 for 1080p): the tensor matches full decode +
+/// preprocess within a small tolerance, and the composed transform maps
+/// original pixels.
+#[test]
+fn scaled_decode_matches_full_decode() {
+    let Some(ff) = setup() else { return };
+    // A smooth, camera-like source: testsrc2's one-pixel edges alias
+    // differently under every down-sampling filter.
+    let src = "gradients=size=1920x1080:rate=25:duration=0.4:speed=0.05,format=yuv420p";
+    let data = std::fs::read(generate(
+        &ff,
+        "h264-1080p-gradients.h264",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            src,
+            "-c:v",
+            "libx264",
+            "-g",
+            "25",
+            "-bf",
+            "0",
+            "-crf",
+            "12",
+            "-bsf:v",
+            "h264_mp4toannexb",
+            "-f",
+            "h264",
+        ],
+    ))
+    .unwrap();
+    let aus = split_annexb(&data, Codec::H264);
+    let out = letterbox_640();
+    let spec = out.tensor;
+    let full = decode_all_with(Codec::H264, &aus, DecodePolicy::FULL);
+    let f = &full[5];
+    assert_eq!((f.desc.width, f.desc.height, f.scaled_from), (1920, 1080, None));
+    let (tf, rgb_full) = engine_preprocess(f, &spec);
+    // `auto` stops at half size (960x540); a 640x640 box decodes at the
+    // tensor scale (640x360, sampled 1:1).
+    for (label, policy, size, ratio) in [
+        ("auto", DecodePolicy::new(DecodeSize::Auto, [&out], None), (960, 540), 4),
+        ("640x640", DecodePolicy::new("640x640".parse().unwrap(), [], None), (640, 360), 9),
+    ] {
+        let scaled = decode_all_with(Codec::H264, &aus, policy);
+        assert_eq!(full.len(), scaled.len());
+        let a = &scaled[5];
+        assert_eq!((a.desc.width, a.desc.height), size, "{label}");
+        assert_eq!(a.scaled_from, Some((1920, 1080)));
+        assert_eq!(a.source_size(), (1920, 1080));
+        assert_eq!(a.desc.byte_len() * ratio, f.desc.byte_len());
+
+        let (ta, rgb_scaled) = engine_preprocess(a, &spec);
+        // Same mapping from original pixels.
+        for (x, y) in [(0.0, 0.0), (1920.0, 1080.0), (960.0, 540.0), (13.5, 1000.25)] {
+            let (p, q) = (tf.apply(x, y), ta.apply(x, y));
+            assert!((p.0 - q.0).abs() < 1e-3 && (p.1 - q.1).abs() < 1e-3, "{p:?} vs {q:?}");
+        }
+        let mut diffs: Vec<f32> =
+            rgb_full.iter().zip(&rgb_scaled).map(|(a, b)| (a - b).abs()).collect();
+        let mean = diffs.iter().map(|d| *d as f64).sum::<f64>() / diffs.len() as f64;
+        diffs.sort_by(f32::total_cmp);
+        let p99 = diffs[diffs.len() * 99 / 100];
+        let max = diffs[diffs.len() - 1];
+        eprintln!("{label} vs full decode: mean {mean:.3}, p99 {p99:.2}, max {max:.1} (0..255)");
+        assert!(
+            mean < 0.5 && p99 < 3.0 && max < 16.0,
+            "{label}: mean {mean}, p99 {p99}, max {max}"
+        );
+        // The letterbox bands are padding in both.
+        assert_eq!(rgb_scaled[0], 114.0);
+    }
+}
+
+/// Preprocesses a frame like the engine's CUDA path (waiting for and
+/// releasing lent surfaces) and returns the f32 tensor bytes.
+fn preprocess_frame(frame: &Frame, spec: &TensorSpec, stream: &CudaStream) -> Vec<u8> {
+    let device = stream.device().clone();
+    let pre = Preprocessor::get(&device).unwrap();
+    let m = Affine2::fit(
+        frame.desc.width as f32,
+        frame.desc.height as f32,
+        spec.width as f32,
+        spec.height as f32,
+        spec.resize,
+    );
+    let s = Affine2::sampling_matrix(&m).unwrap();
+    let out = DeviceBuffer::alloc(&device, spec.image_bytes()).unwrap();
+    let lent = match &frame.data {
+        FrameData::Device(m) => m.as_any().downcast_ref::<LentSurface>(),
+        FrameData::Host(_) => None,
+    };
+    if let Some(l) = lent {
+        l.wait_ready(stream).unwrap();
+    }
+    pre.preprocess_into(stream, &SourceImage::from_frame(frame).unwrap(), &[s], &out, 0, spec)
+        .unwrap();
+    if let Some(l) = lent {
+        l.record_use(stream).unwrap();
+    }
+    stream.synchronize().unwrap();
+    out.to_vec().unwrap()
+}
+
+/// Decodes `aus` and preprocesses every frame as soon as it is emitted
+/// (the engine's usage); returns `(pts, tensor, lent)` per frame.
+fn decode_and_preprocess(
+    codec: Codec,
+    aus: &[Vec<u8>],
+    policy: DecodePolicy,
+    zero_copy: bool,
+    spec: &TensorSpec,
+) -> Vec<(i64, Vec<u8>, bool)> {
+    let device = CudaDevice::get(0).unwrap();
+    let stream = CudaStream::new(&device).unwrap();
+    let mut dec = NvdecDecoder::open_with(&params(codec), 0, 8, policy)
+        .expect("open nvdec")
+        .with_zero_copy(zero_copy);
+    let mut out = Vec::new();
+    let mut sink = |f: Frame| {
+        let lent = matches!(&f.data, FrameData::Device(m)
+            if m.as_any().downcast_ref::<LentSurface>().is_some());
+        out.push((f.pts, preprocess_frame(&f, spec, &stream), lent));
+    };
+    for (i, au) in aus.iter().enumerate() {
+        dec.decode(&packet(codec, au.clone(), i), true, &mut sink).expect("decode");
+    }
+    dec.flush(&mut sink).expect("flush");
+    drop(dec);
+    out
+}
+
+/// Zero-copy frames (preprocessed straight from the mapped NVDEC surface)
+/// give bit-identical tensors to the copy path, with B-frame reordering,
+/// 1080p cropping, decode-time scaling, H.265 and the end-of-stream flush.
+#[test]
+fn zero_copy_matches_copy() {
+    let Some(ff) = setup() else { return };
+    let spec = TensorSpec {
+        width: 320,
+        height: 320,
+        normalize: Normalize::NONE,
+        dtype: DType::F32,
+        ..Default::default()
+    };
+    let b_frames = h264(&ff, "zc-h264-720p-b.h264", "1280x720", 30, &["-bf", "2"]);
+    // 1080p: coded as 1088 lines, cropped by the SPS.
+    let hd = h264(&ff, "zc-h264-1080p.h264", "1920x1080", 10, &["-bf", "0"]);
+    let hevc = h265(&ff, "zc-h265-360p.hevc", "640x360", 20, "yuv420p");
+    let scaled = DecodePolicy::new("320x320".parse::<DecodeSize>().unwrap(), [], None);
+    let cases = [
+        ("h264 b-frames", Codec::H264, b_frames, DecodePolicy::FULL),
+        ("h264 1080p", Codec::H264, hd, DecodePolicy::FULL),
+        (
+            "h264 scaled",
+            Codec::H264,
+            h264(&ff, "h264-720p.h264", "1280x720", 50, &["-bf", "0"]),
+            scaled,
+        ),
+        ("h265", Codec::H265, hevc, DecodePolicy::FULL),
+    ];
+    for (name, codec, data, policy) in cases {
+        let aus = split_annexb(&data, codec);
+        let copy = decode_and_preprocess(codec, &aus, policy.clone(), false, &spec);
+        let zc = decode_and_preprocess(codec, &aus, policy, true, &spec);
+        assert_eq!(copy.len(), zc.len(), "{name}");
+        assert!(!copy.iter().any(|x| x.2), "{name}: copy path lent a surface");
+        let lent = zc.iter().filter(|x| x.2).count();
+        assert!(lent >= zc.len() / 2, "{name}: only {lent} of {} frames lent", zc.len());
+        for ((pa, a, _), (pb, b, _)) in copy.iter().zip(&zc) {
+            assert_eq!(pa, pb, "{name}");
+            assert!(a == b, "{name}: tensors differ at pts {pa}");
+        }
+    }
+}
+
+/// Frames held past the next decode call (contract violation, or the
+/// flush case) make the decoder fall back to copies instead of failing,
+/// and every lent surface is released again once the frames are dropped.
+#[test]
+fn zero_copy_falls_back_when_frames_are_held() {
+    let Some(ff) = setup() else { return };
+    let aus = split_annexb(&h264(&ff, "h264-360p.h264", "640x360", 25, &["-bf", "0"]), Codec::H264);
+    let mut dec = NvdecDecoder::open(&params(Codec::H264), 0, 4).unwrap().with_zero_copy(true);
+    let is_lent = |f: &Frame| {
+        matches!(&f.data, FrameData::Device(m)
+            if m.as_any().downcast_ref::<LentSurface>().is_some())
+    };
+    let mut held = Vec::new();
+    for (i, au) in aus.iter().take(10).enumerate() {
+        dec.decode(&packet(Codec::H264, au.clone(), i), true, &mut |f| held.push(f)).unwrap();
+    }
+    assert_eq!(held.len(), 10);
+    let lent = held.iter().filter(|f| is_lent(f)).count();
+    assert!((1..=2).contains(&lent), "{lent} lent while held");
+    drop(held);
+    let mut lent_after = 0;
+    for (i, au) in aus.iter().enumerate().skip(10) {
+        dec.decode(&packet(Codec::H264, au.clone(), i), true, &mut |f| {
+            lent_after += is_lent(&f) as usize;
+        })
+        .unwrap();
+    }
+    assert_eq!(lent_after, 15, "frames dropped right away are all lent");
+}
+
+/// H.265 with B-frames (the `h265` helper disables them).
+fn h265_b(ff: &Path, name: &str, size: &str, frames: u32) -> Vec<u8> {
+    let src = testsrc(size, frames);
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        &src,
+        "-c:v",
+        "libx265",
+        "-pix_fmt",
+        "yuv420p",
+        "-x265-params",
+        "keyint=25:bframes=2:log-level=error",
+        "-f",
+        "hevc",
+    ];
+    std::fs::read(generate(ff, name, &args)).unwrap()
+}
+
+/// One decoded frame: `(pts, source size, tensor, lent)`.
+type Decoded = (i64, (u32, u32), Vec<u8>, bool);
+
+/// Decodes `aus` as a single stream (resolution changes without a flush).
+/// Frames are preprocessed as soon as they are emitted, except the first
+/// `hold` ones, which are kept until the whole stream is decoded (across
+/// decoder reconfigurations). Sorted by pts.
+fn decode_stream(
+    codec: Codec,
+    aus: &[Vec<u8>],
+    policy: DecodePolicy,
+    zero_copy: bool,
+    hold: usize,
+    spec: &TensorSpec,
+) -> Vec<Decoded> {
+    let device = CudaDevice::get(0).unwrap();
+    let stream = CudaStream::new(&device).unwrap();
+    let mut dec = NvdecDecoder::open_with(&params(codec), 0, 8, policy)
+        .expect("open nvdec")
+        .with_zero_copy(zero_copy);
+    let summarize = |f: &Frame| -> Decoded {
+        let lent = matches!(&f.data, FrameData::Device(m)
+            if m.as_any().downcast_ref::<LentSurface>().is_some());
+        (f.pts, f.source_size(), preprocess_frame(f, spec, &stream), lent)
+    };
+    let mut held = Vec::new();
+    let mut out = Vec::new();
+    let mut sink = |f: Frame| {
+        if held.len() < hold {
+            held.push(f);
+        } else {
+            out.push(summarize(&f));
+        }
+    };
+    for (i, au) in aus.iter().enumerate() {
+        dec.decode(&packet(codec, au.clone(), i), true, &mut sink).expect("decode");
+    }
+    dec.flush(&mut sink).expect("flush");
+    out.extend(held.iter().map(summarize));
+    drop(held);
+    // The decoder still works after the held frames are released.
+    let mut more = 0;
+    for (i, au) in aus.iter().take(10).enumerate() {
+        dec.decode(&packet(codec, au.clone(), 1000 + i), true, &mut |f| {
+            more += 1;
+            drop(f);
+        })
+        .expect("decode after release");
+    }
+    dec.flush(&mut |_| more += 1).expect("flush");
+    assert_eq!(more, 10);
+    drop(dec);
+    out.sort_by_key(|x| x.0);
+    out
+}
+
+/// Regression: a resolution change inside one parse call (frames of the
+/// old sequence displayed, then the decoder recreated) must not unmap
+/// lent surfaces still referenced by frames not yet handed out (dangling
+/// pointers, CUDA_ERROR_ILLEGAL_ADDRESS), nor by frames a consumer holds.
+/// H.264 and H.265 with B-frames, 720p -> 360p -> 720p without a flush.
+#[test]
+fn zero_copy_survives_resolution_changes() {
+    let Some(ff) = setup() else { return };
+    let spec = TensorSpec {
+        width: 320,
+        height: 320,
+        normalize: Normalize::NONE,
+        dtype: DType::F32,
+        ..Default::default()
+    };
+    let h264_big = h264(&ff, "zc-h264-720p-b.h264", "1280x720", 30, &["-bf", "2"]);
+    let h264_small = h264(&ff, "zc-seq-h264-360p-b.h264", "640x360", 20, &["-bf", "2"]);
+    let h265_big = h265_b(&ff, "zc-seq-h265-720p-b.hevc", "1280x720", 30);
+    let h265_small = h265_b(&ff, "zc-seq-h265-360p-b.hevc", "640x360", 20);
+    let scaled = DecodePolicy::new("320x320".parse::<DecodeSize>().unwrap(), [], None);
+    let cases = [
+        ("h264", Codec::H264, &h264_big, &h264_small, DecodePolicy::FULL),
+        ("h264 scaled", Codec::H264, &h264_big, &h264_small, scaled),
+        ("h265", Codec::H265, &h265_big, &h265_small, DecodePolicy::FULL),
+    ];
+    for (name, codec, big, small, policy) in cases {
+        let (big, small) = (split_annexb(big, codec), split_annexb(small, codec));
+        let aus: Vec<Vec<u8>> = big.iter().chain(&small).chain(&big).cloned().collect();
+        let copy = decode_stream(codec, &aus, policy.clone(), false, 0, &spec);
+        assert_eq!(copy.len(), aus.len(), "{name}");
+        assert!(!copy.iter().any(|x| x.3), "{name}: copy path lent a surface");
+        let sizes: Vec<_> = copy.iter().map(|x| x.1).collect();
+        let (n1, n2) = (big.len(), big.len() + small.len());
+        assert!(sizes[..n1].iter().all(|s| *s == sizes[0]), "{name}: {sizes:?}");
+        assert!(sizes[n1..n2].iter().all(|s| *s == sizes[n1]), "{name}: {sizes:?}");
+        assert!(sizes[n2..].iter().all(|s| *s == sizes[0]), "{name}: {sizes:?}");
+        assert_ne!(sizes[0], sizes[n1], "{name}: no resolution change");
+        // Frames handed out at once; then the first segment held across both
+        // reconfigurations (the old decoders must stay alive).
+        for hold in [0, n1] {
+            let zc = decode_stream(codec, &aus, policy.clone(), true, hold, &spec);
+            assert_eq!(copy.len(), zc.len(), "{name} hold {hold}");
+            assert!(zc.iter().any(|x| x.3), "{name} hold {hold}: nothing lent");
+            for (a, b) in copy.iter().zip(&zc) {
+                assert_eq!((a.0, a.1), (b.0, b.1), "{name} hold {hold}");
+                assert!(a.2 == b.2, "{name} hold {hold}: tensors differ at pts {}", a.0);
+            }
+        }
+    }
+}
+
+/// Every resolution change re-evaluates the policy; a bounding box keeps
+/// the aspect ratio; HEVC scales too.
+#[test]
+fn scaled_decode_follows_resolution_changes() {
+    let Some(ff) = setup() else { return };
+    let small =
+        split_annexb(&h264(&ff, "h264-360p.h264", "640x360", 25, &["-bf", "0"]), Codec::H264);
+    let big =
+        split_annexb(&h264(&ff, "h264-720p.h264", "1280x720", 50, &["-bf", "0"]), Codec::H264);
+    let policy = DecodePolicy::new("480x480".parse::<DecodeSize>().unwrap(), [], None);
+    let mut dec = NvdecDecoder::open_with(&params(Codec::H264), 0, 4, policy.clone()).unwrap();
+    let mut frames = Vec::new();
+    let aus = big.iter().take(10).chain(small.iter().take(10)).chain(big.iter().take(10));
+    for (i, au) in aus.enumerate() {
+        dec.decode(&packet(Codec::H264, au.clone(), i), true, &mut |f| frames.push(f)).unwrap();
+    }
+    dec.flush(&mut |f| frames.push(f)).unwrap();
+    assert_eq!(frames.len(), 30);
+    let sizes: Vec<_> =
+        frames.iter().map(|f| (f.desc.width, f.desc.height, f.scaled_from)).collect();
+    assert!(sizes[..10].iter().all(|s| *s == (480, 270, Some((1280, 720)))), "{sizes:?}");
+    assert!(sizes[10..20].iter().all(|s| *s == (480, 270, Some((640, 360)))), "{sizes:?}");
+    assert!(sizes[20..].iter().all(|s| *s == (480, 270, Some((1280, 720)))), "{sizes:?}");
+    check_rgb(&frames[25]);
+
+    let hevc = split_annexb(&h265(&ff, "h265-720p.hevc", "1280x720", 50, "yuv420p"), Codec::H265);
+    let frames = decode_all_with(Codec::H265, &hevc[..10], policy);
+    assert!(frames.iter().all(|f| (f.desc.width, f.desc.height) == (480, 270)));
+    check_rgb(&frames[3]);
+}
+
+/// Extreme down-scaling (4K to the 1/8 floor) and MJPEG.
+#[test]
+fn scaled_decode_extremes() {
+    let Some(ff) = setup() else { return };
+    let data = h264(&ff, "h264-2160p.h264", "3840x2160", 5, &["-bf", "0", "-preset", "ultrafast"]);
+    let aus = split_annexb(&data, Codec::H264);
+    let policy = DecodePolicy::new("16x16".parse().unwrap(), [], None);
+    let frames = decode_all_with(Codec::H264, &aus, policy);
+    assert_eq!(frames.len(), 5);
+    assert_eq!((frames[0].desc.width, frames[0].desc.height), (480, 270));
+    check_rgb(&frames[2]);
+
+    let src = testsrc("1280x720", 4);
+    let data = std::fs::read(generate(
+        &ff,
+        "mjpeg-720p.mjpeg",
+        &[
+            "-f", "lavfi", "-i", &src, "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "3", "-f",
+            "mjpeg",
+        ],
+    ))
+    .unwrap();
+    let jpegs = split_jpeg(&data);
+    let policy = DecodePolicy::new("640x640".parse().unwrap(), [], None);
+    match NvdecDecoder::open_with(&params(Codec::Mjpeg), 0, 4, policy.clone()) {
+        Ok(_) => {}
+        Err(Error::Unavailable(e)) => {
+            eprintln!("skipping MJPEG: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    }
+    let frames = decode_all_with(Codec::Mjpeg, &jpegs, policy);
+    assert_eq!(frames.len(), 4);
+    assert_eq!((frames[0].desc.width, frames[0].desc.height), (640, 360));
+    assert_eq!(frames[0].scaled_from, Some((1280, 720)));
+    check_rgb(&frames[1]);
+}
+
 /// NVDEC throughput on a generated 1080p H.264 clip:
 /// `cargo test --release -p camtensor-decode --test nvdec -- --ignored --nocapture`
 #[test]
@@ -514,4 +967,158 @@ fn bench_nvdec_1080p_h264() {
         n as f64 / s
     );
     assert_eq!(n, 4 * aus.len());
+}
+
+/// Copy vs zero-copy display path, one decoder as fast as possible, every
+/// frame preprocessed to 640x640 f16 like the engine does (fence per
+/// image, waited 8 images later):
+/// `cargo test --release -p camtensor-decode --test nvdec zero_copy_throughput -- --ignored --nocapture`
+#[test]
+#[ignore = "benchmark"]
+fn bench_zero_copy_throughput() {
+    let Some(ff) = setup() else { return };
+    let data = h264(&ff, "h264-1080p.h264", "1920x1080", 250, &["-bf", "0", "-preset", "veryfast"]);
+    let aus = split_annexb(&data, Codec::H264);
+    let device = CudaDevice::get(0).unwrap();
+    let stream = CudaStream::new(&device).unwrap();
+    let pre = Preprocessor::get(&device).unwrap();
+    let spec = TensorSpec { width: 640, height: 640, dtype: DType::F16, ..Default::default() };
+    let out = DeviceBuffer::alloc(&device, spec.image_bytes() * 8).unwrap();
+    let events: Vec<CudaEvent> = (0..8).map(|_| CudaEvent::new(&device, false).unwrap()).collect();
+    for round in 0..3 {
+        for zero_copy in [false, true] {
+            let mut dec =
+                NvdecDecoder::open(&params(Codec::H264), 0, 8).unwrap().with_zero_copy(zero_copy);
+            let mut n = 0usize;
+            let mut submit = std::time::Duration::ZERO;
+            let mut sink = |f: Frame| {
+                let m = Affine2::fit(1920.0, 1080.0, 640.0, 640.0, spec.resize);
+                let s = Affine2::sampling_matrix(&m).unwrap();
+                let lent = match &f.data {
+                    FrameData::Device(m) => m.as_any().downcast_ref::<LentSurface>(),
+                    FrameData::Host(_) => None,
+                };
+                if let Some(l) = lent {
+                    l.wait_ready(&stream).unwrap();
+                }
+                let slot = n % 8;
+                events[slot].synchronize().unwrap();
+                let src = SourceImage::from_frame(&f).unwrap();
+                pre.preprocess_into(&stream, &src, &[s], &out, slot * spec.image_bytes(), &spec)
+                    .unwrap();
+                if let Some(l) = lent {
+                    l.record_use(&stream).unwrap();
+                }
+                events[slot].record(&stream).unwrap();
+                n += 1;
+            };
+            for (i, au) in aus.iter().take(25).enumerate() {
+                dec.decode(&packet(Codec::H264, au.clone(), i), true, &mut sink).unwrap();
+            }
+            let t = std::time::Instant::now();
+            for pass in 0..2 {
+                for (i, au) in aus.iter().enumerate() {
+                    let t0 = std::time::Instant::now();
+                    dec.decode(
+                        &packet(Codec::H264, au.clone(), 1000 * (pass + 1) + i),
+                        true,
+                        &mut sink,
+                    )
+                    .unwrap();
+                    submit += t0.elapsed();
+                }
+            }
+            dec.flush(&mut sink).unwrap();
+            stream.synchronize().unwrap();
+            let s = t.elapsed().as_secs_f64();
+            drop(sink);
+            println!(
+                "round {round} zero_copy={zero_copy:<5}: {:.0} fps, decode call {:.0} us/frame",
+                (n - 25) as f64 / s,
+                submit.as_secs_f64() * 1e6 / (2 * aus.len()) as f64
+            );
+        }
+    }
+}
+
+/// Device memory per decoder and single-decoder throughput for each decode
+/// size (full, `auto` for a 640x640 letterbox output, a 960x540 box), with
+/// the copy path and with zero-copy, at 1080p and 4K:
+/// `cargo test --release -p camtensor-decode --test nvdec decode_size -- --ignored --nocapture`
+///
+/// 16 decoders decode 30 frames each and drop every frame right away (as
+/// the engine does after preprocessing). Memory is the device's free-memory
+/// drop, so other GPU users add noise; rounds alternate to expose it.
+#[test]
+#[ignore = "benchmark"]
+fn bench_decode_size_memory_and_throughput() {
+    let Some(ff) = setup() else { return };
+    let device = CudaDevice::get(0).unwrap();
+    let out = letterbox_640();
+    let clips = [
+        (
+            "1080p",
+            h264(&ff, "h264-1080p.h264", "1920x1080", 250, &["-bf", "0", "-preset", "veryfast"]),
+        ),
+        (
+            "2160p",
+            h264(
+                &ff,
+                "h264-2160p-100.h264",
+                "3840x2160",
+                100,
+                &["-bf", "0", "-preset", "ultrafast"],
+            ),
+        ),
+    ];
+    let open = |policy: &DecodePolicy, zero_copy: bool| {
+        NvdecDecoder::open_with(&params(Codec::H264), 0, 8, policy.clone())
+            .unwrap()
+            .with_zero_copy(zero_copy)
+    };
+    for (name, data) in clips {
+        let aus = split_annexb(&data, Codec::H264);
+        for round in 0..2 {
+            for zero_copy in [false, true] {
+                for (label, policy) in [
+                    ("full", DecodePolicy::FULL),
+                    ("auto", DecodePolicy::new(DecodeSize::Auto, [&out], None)),
+                    ("960x540", DecodePolicy::new("960x540".parse().unwrap(), [], None)),
+                ] {
+                    device.synchronize().unwrap();
+                    let free0 = device.memory_info().unwrap().0;
+                    let mut decs = Vec::new();
+                    let mut size = (0, 0);
+                    for _ in 0..16 {
+                        let mut d = open(&policy, zero_copy);
+                        for (i, au) in aus.iter().take(30).enumerate() {
+                            d.decode(&packet(Codec::H264, au.clone(), i), true, &mut |f| {
+                                size = (f.desc.width, f.desc.height);
+                            })
+                            .unwrap();
+                        }
+                        decs.push(d);
+                    }
+                    device.synchronize().unwrap();
+                    let free1 = device.memory_info().unwrap().0;
+                    let per = (free0 as f64 - free1 as f64) / 16.0 / 1048576.0;
+                    drop(decs);
+                    let mut d = open(&policy, zero_copy);
+                    let mut n = 0usize;
+                    let t = std::time::Instant::now();
+                    for (i, au) in aus.iter().enumerate() {
+                        d.decode(&packet(Codec::H264, au.clone(), i), true, &mut |_| n += 1)
+                            .unwrap();
+                    }
+                    d.flush(&mut |_| n += 1).unwrap();
+                    let fps = n as f64 / t.elapsed().as_secs_f64();
+                    println!(
+                        "{name} zero_copy={zero_copy:<5} {label:7} round {round}: decoded {}x{}, \
+                         {per:6.1} MiB/decoder, {fps:5.0} fps",
+                        size.0, size.1
+                    );
+                }
+            }
+        }
+    }
 }

@@ -18,6 +18,18 @@
 //! `pts` is in 90 kHz ticks and stays monotonic across reconnects (a new
 //! session continues from the previous one, advanced by the outage).
 //! `capture_time_ns` is derived from RTCP sender reports once one arrived.
+//!
+//! Source URLs:
+//!
+//! * `rtsp://` — plain RTSP (TCP interleaved or UDP).
+//! * `rtsps://` — RTSP over TLS (feature `tls`, default port 322), always
+//!   TCP interleaved; see [`SourceConfig::tls`] for certificate checks.
+//!   retina only speaks plain TCP, so each session runs through a private
+//!   loopback TLS proxy that also rewrites URIs and performs the RTSP
+//!   authentication.
+//! * `onvif://user:pass@host[:port]/?profile=<token|index>` — resolved
+//!   through the camera's ONVIF media service ([`onvif::resolve`]) to the
+//!   profile's RTSP URI on every connect and reconnect.
 
 #![forbid(unsafe_code)]
 
@@ -30,24 +42,35 @@ use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use camtensor_core::{EncodedPacket, StreamConfig, StreamParams, Transport};
+use camtensor_core::{EncodedPacket, StreamConfig, StreamParams, TlsConfig, Transport};
 
+mod auth;
 mod convert;
+pub mod onvif;
+#[cfg(feature = "tls")]
+mod rtsps;
 mod source;
+#[cfg(feature = "tls")]
+mod tls;
+mod util;
+mod xml;
 
 /// Connection settings of one RTSP source.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SourceConfig {
     /// Stream identifier copied into every packet.
     pub stream_id: Arc<str>,
-    /// `rtsp://` URL; credentials may be embedded (percent-encoded).
+    /// `rtsp://`, `rtsps://` or `onvif://` URL; credentials may be embedded
+    /// (percent-encoded).
     pub url: String,
     /// User name (overrides the URL).
     pub username: Option<String>,
     /// Password (overrides the URL).
     pub password: Option<String>,
-    /// RTP transport.
+    /// RTP transport (ignored for `rtsps://`, which always uses TCP).
     pub transport: Transport,
+    /// Certificate checks for `rtsps://`.
+    pub tls: TlsConfig,
     /// Upper bound of the reconnect back-off.
     pub max_reconnect_ms: u64,
     /// A session that delivers no video for this long is treated as failed.
@@ -63,6 +86,7 @@ impl SourceConfig {
             username: None,
             password: None,
             transport: Transport::Tcp,
+            tls: TlsConfig::default(),
             max_reconnect_ms: 10_000,
             data_timeout: Duration::from_secs(10),
         }
@@ -77,6 +101,7 @@ impl std::fmt::Debug for SourceConfig {
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("transport", &self.transport)
+            .field("tls", &self.tls)
             .field("max_reconnect_ms", &self.max_reconnect_ms)
             .field("data_timeout", &self.data_timeout)
             .finish()
@@ -101,6 +126,7 @@ impl From<&StreamConfig> for SourceConfig {
             username: s.username.clone(),
             password: s.password.clone(),
             transport: s.transport,
+            tls: s.tls.clone(),
             max_reconnect_ms: s.max_reconnect_ms,
             data_timeout: Duration::from_secs(10),
         }

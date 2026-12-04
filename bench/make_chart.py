@@ -2,7 +2,7 @@
 
     python bench/make_chart.py
 
-Numbers come from docs/benchmarks.md (16 cameras, 1080p25 H.264).
+Numbers come from docs/benchmarks.md (medians of bench/compare.py).
 """
 
 import os
@@ -10,84 +10,106 @@ import os
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 OUT = os.path.join(ROOT, "docs", "assets")
 
-ROWS = [  # (label, images/s, cpu %)
-    ("OpenCV + NumPy", 156, 762),
-    ("camtensor · CPU decode", 389, 454),
-    ("camtensor · NVDEC", 400, 25),
+SERIES = ["OpenCV + NumPy", "camtensor v0.1.0", "camtensor v0.2.0"]
+
+# 16 cameras: (row, [(series, images/s, CPU %)])
+PIPELINES = [
+    ("CPU decode", [(0, 206, 1284), (1, 400, 378), (2, 400, 356)]),
+    ("NVDEC", [(1, 400, 17), (2, 400, 12)]),
 ]
-REALTIME = 400  # 16 cameras x 25 fps
+# NVDEC, by number of cameras: (row, [(series, CPU %, GPU memory MiB)])
+SCALING = [
+    ("16 cameras", [(1, 17, 944), (2, 12, 796)]),
+    ("32 cameras", [(1, 30, 2104), (2, 23, 1441)]),
+    ("48 cameras", [(1, 46, 3138), (2, 35, 2122)]),
+]
 
 THEMES = {
-    "light": dict(surface="#fcfcfb", text="#0b0b0b", text2="#52514e", muted="#8a8984",
-                  grid="#e6e5e0", series=["#2a78d6", "#eb6834", "#1baf7a"]),
-    "dark": dict(surface="#1a1a19", text="#f0efec", text2="#c3c2b7", muted="#8f8e88",
-                 grid="#33332f", series=["#3987e5", "#d95926", "#199e70"]),
+    "light": dict(surface="#fcfcfb", text="#0b0b0b", text2="#52514e", axis="#c9c8c2",
+                  series=["#257de0", "#f47230", "#00b894"]),
+    "dark": dict(surface="#1a1a19", text="#f0efec", text2="#c3c2b7", axis="#4a4a45",
+                 series=["#338ced", "#e76624", "#00a888"]),
 }
 
-W, H = 880, 280
-LABEL_W = 200
-PANEL_W = 300
-GAP = 40
-TOP = 84
-ROW_H = 44
-BAR_H = 22
+W = 880
+MARGIN = 24
+PANELS = (128, 520)  # x of the two panels
+PANEL_W = 270  # longest bar; its value is written after it
+BAR_H = 16
+BAR_GAP = 2
+GROUP_GAP = 14
 FONT = "system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
 
 
-def bar(x, y, w, h, r, color):
+def text(x, y, s, color, size=13, weight=400):
+    return f'<text x="{x:g}" y="{y:g}" font-size="{size}" font-weight="{weight}" fill="{color}">{s}</text>'
+
+
+def bar(x, y, w, color):
     """Bar anchored at x with a rounded data end (right side only)."""
-    r = min(r, w / 2, h / 2)
-    return (f'<path d="M{x},{y} H{x + w - r} Q{x + w},{y} {x + w},{y + r} V{y + h - r} '
-            f'Q{x + w},{y + h} {x + w - r},{y + h} H{x} Z" fill="{color}"/>')
+    r = min(4, w / 2)
+    return (f'<path d="M{x:g},{y:g} H{x + w - r:.1f} Q{x + w:.1f},{y:g} {x + w:.1f},{y + r:g} '
+            f'V{y + BAR_H - r:g} Q{x + w:.1f},{y + BAR_H:g} {x + w - r:.1f},{y + BAR_H:g} H{x:g} Z" fill="{color}"/>')
 
 
-def panel(x0, title, subtitle, values, vmax, ticks, fmt, t, ref=None):
-    s = [f'<text x="{x0}" y="{TOP - 34}" font-size="14" font-weight="600" fill="{t["text"]}">{title}</text>',
-         f'<text x="{x0}" y="{TOP - 16}" font-size="12" fill="{t["text2"]}">{subtitle}</text>']
-    bottom = TOP + ROW_H * len(values)
-    vals = []
-    for v in ticks:
-        gx = x0 + PANEL_W * v / vmax
-        s.append(f'<line x1="{gx:.1f}" y1="{TOP - 4}" x2="{gx:.1f}" y2="{bottom}" stroke="{t["grid"]}" stroke-width="1"/>')
-        s.append(f'<text x="{gx:.1f}" y="{bottom + 16}" font-size="11" fill="{t["muted"]}" text-anchor="middle">{fmt(v)}</text>')
-    for i, v in enumerate(values):
-        y = TOP + i * ROW_H + (ROW_H - BAR_H) / 2
-        w = max(PANEL_W * v / vmax, 3)
-        s.append(bar(x0, y, w, BAR_H, 4, t["series"][i]))
-        vals.append(f'<text x="{x0 + w + 6:.1f}" y="{y + BAR_H / 2 + 4.5:.1f}" font-size="13" font-weight="600" '
-                    f'fill="{t["text"]}" stroke="{t["surface"]}" stroke-width="4" paint-order="stroke" '
-                    f'stroke-linejoin="round">{fmt(v)}</text>')
-    if ref is not None:
-        rx = x0 + PANEL_W * ref[0] / vmax
-        s.append(f'<line x1="{rx:.1f}" y1="{TOP - 4}" x2="{rx:.1f}" y2="{bottom}" stroke="{t["text2"]}" '
-                 f'stroke-width="1.5" stroke-dasharray="4 3"/>')
-        s.append(f'<text x="{rx + 4:.1f}" y="{TOP - 2}" font-size="11" fill="{t["text2"]}">{ref[1]}</text>')
-    return s + vals
+def section(top, title, rows, panels, t):
+    """Grouped bars in two panels; `panels` is [(title, hint, unit)]. Returns (svg, bottom)."""
+    s = [text(MARGIN, top, title, t["text"], 15, 600)]
+    for x, (name, hint, _) in zip(PANELS, panels):
+        s.append(f'<text x="{x}" y="{top + 28}" font-size="13" font-weight="600" fill="{t["text"]}">{name}'
+                 f'<tspan font-weight="400" fill="{t["text2"]}"> · {hint}</tspan></text>')
+    first = y = top + 42
+    for label, bars in rows:
+        height = len(bars) * (BAR_H + BAR_GAP) - BAR_GAP
+        s.append(text(MARGIN, y + height / 2 + 4.5, label, t["text"]))
+        for series, *values in bars:
+            for i, (x, v) in enumerate(zip(PANELS, values)):
+                vmax = max(b[i + 1] for _, bs in rows for b in bs)
+                w = max(PANEL_W * v / vmax, 3)
+                s.append(bar(x, y, w, t["series"][series]))
+                s.append(text(round(x + w + 6, 1), y + BAR_H / 2 + 4.5, f"{v:,}{panels[i][2]}", t["text"], 12, 600))
+            y += BAR_H + BAR_GAP
+        y += GROUP_GAP - BAR_GAP
+    bottom = y - GROUP_GAP
+    for x in PANELS:
+        s.append(f'<line x1="{x - 0.5}" y1="{first - 4}" x2="{x - 0.5}" y2="{bottom + 4}" stroke="{t["axis"]}"/>')
+    return s, bottom
+
+
+def describe(rows, units):
+    return "; ".join(
+        f"{label}, {SERIES[s]}: " + ", ".join(f"{v:,}{u}" for v, u in zip(values, units))
+        for label, bars in rows for s, *values in bars)
 
 
 def render(name, t):
-    s = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
-         f'font-family="{FONT}" role="img" aria-labelledby="ttl desc">',
-         '<title id="ttl">camtensor vs OpenCV, 16 cameras 1080p25 H.264</title>',
-         '<desc id="desc">' + "; ".join(f"{l}: {a} images/s, {c}% CPU" for l, a, c in ROWS) + "</desc>",
-         f'<rect width="{W}" height="{H}" rx="8" fill="{t["surface"]}"/>']
-    for i, (label, _, _) in enumerate(ROWS):
-        y = TOP + i * ROW_H + ROW_H / 2
-        s.append(f'<rect x="16" y="{y - 5:.1f}" width="10" height="10" rx="2" fill="{t["series"][i]}"/>')
-        s.append(f'<text x="32" y="{y + 4.5:.1f}" font-size="13" fill="{t["text"]}">{label}</text>')
-    x1 = LABEL_W
-    s += panel(x1, "Images per second", "higher is better",
-               [r[1] for r in ROWS], 520, [0, 100, 200, 300, 400, 500], lambda v: f"{v:g}", t,
-               ref=(REALTIME, "real time (16 × 25 fps)"))
-    x2 = LABEL_W + PANEL_W + GAP + 20
-    s += panel(x2, "CPU (100% = one core)", "lower is better",
-               [r[2] for r in ROWS], 1000, [0, 250, 500, 750, 1000], lambda v: f"{v:g}%", t)
-    s.append(f'<text x="16" y="{H - 14}" font-size="11" fill="{t["muted"]}">16 RTSP cameras · 1080p25 H.264 · '
-             'output 640×640 f16 batches · i9-14900HX + RTX 5070 Laptop · details in docs/benchmarks.md</text>')
-    s.append("</svg>")
+    s = []
+    x = MARGIN
+    for color, label in zip(t["series"], SERIES):
+        s.append(f'<rect x="{x}" y="20" width="10" height="10" rx="2" fill="{color}"/>')
+        s.append(text(x + 16, 29.5, label, t["text"]))
+        x += 150
+    part, bottom = section(66, "16 cameras, real time is 400 images/s", PIPELINES,
+                           [("Images per second", "higher is better", ""),
+                            ("CPU, 100% = one core", "lower is better", "%")], t)
+    s += part
+    part, bottom = section(bottom + 44, "NVDEC, every camera in real time", SCALING,
+                           [("CPU, 100% = one core", "lower is better", "%"),
+                            ("GPU memory", "lower is better", " MiB")], t)
+    s += part
+    h = round(bottom + 46)
+    s.append(text(MARGIN, h - 16, "RTSP 1080p25 H.264 to 640×640 batches · i9-14900HX, RTX 5070 Laptop · "
+                  "medians of 3 or more runs · details in docs/benchmarks.md", t["text2"], 11))
+    desc = (describe(PIPELINES, [" images/s", "% CPU"]) + ". NVDEC: "
+            + describe(SCALING, ["% CPU", " MiB of GPU memory"]))
+    head = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {h}" width="{W}" height="{h}" '
+            f'font-family="{FONT}" role="img" aria-labelledby="ttl desc">',
+            '<title id="ttl">OpenCV, camtensor v0.1.0 and camtensor v0.2.0 on 1080p25 H.264 cameras</title>',
+            f'<desc id="desc">{desc}</desc>',
+            f'<rect width="{W}" height="{h}" rx="8" fill="{t["surface"]}"/>']
     os.makedirs(OUT, exist_ok=True)
     with open(os.path.join(OUT, f"bench-{name}.svg"), "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(s) + "\n")
+        f.write("\n".join(head + s + ["</svg>"]) + "\n")
 
 
 for name, theme in THEMES.items():

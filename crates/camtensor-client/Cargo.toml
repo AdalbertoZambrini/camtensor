@@ -1,6 +1,6 @@
 [package]
 name = "camtensor-client"
-description = "Client for the camtensor service: receive batches through shared memory"
+description = "Client for the camtensor service: receive batches through shared host or GPU memory"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,13 @@ categories.workspace = true
 
 [dependencies]
 camtensor-core.workspace = true
+camtensor-cuda.workspace = true
 memmap2 = "0.9"
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [lints]
 workspace = true

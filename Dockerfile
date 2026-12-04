@@ -32,6 +32,8 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     RUST_LOG=info
 USER camtensor
+# The service listens on all interfaces inside the container, so it requires a
+# token: pass CAMTENSOR_TOKEN (or mount a file and add --token-file).
 EXPOSE 7070 7071
 HEALTHCHECK --interval=30s --timeout=3s CMD ["camtensor", "--log", "error", "caps"]
 ENTRYPOINT ["camtensor"]

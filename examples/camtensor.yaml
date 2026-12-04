@@ -15,3 +15,9 @@ mediamtx:
   paths: ["*"]
   outputs: [detector, preview]
   gating: { mode: auto }
+# Results published by the application (eng.publish) go out on a WebSocket
+# (ws://127.0.0.1:7072/v1/streams/<id>/metadata) and optionally MQTT.
+metadata:
+  listen: 127.0.0.1:7072
+  # token_file: token.txt
+  # mqtt: { broker: "mqtt://127.0.0.1:1883", topic: "camtensor/{stream}/objects", qos: 0 }

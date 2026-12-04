@@ -64,15 +64,10 @@ impl RowTap {
     }
 }
 
-/// One horizontal tap: blends samples at relative byte indices `i` and
-/// `i + ColTaps::d` with weight `f` of the second.
-#[derive(Debug, Clone, Copy)]
-struct ColTap {
-    i: u32,
-    f: f32,
-}
-
-/// Horizontal taps of a contiguous range of output columns on one channel.
+/// Horizontal taps of a contiguous range of output columns on one channel:
+/// column `j` blends the samples at relative byte indices `idx[j]` and
+/// `idx[j] + d` with weight `f[j]` of the second (structure of arrays, so
+/// SIMD kernels load eight taps at once).
 ///
 /// Indices are relative to `base` (a byte offset into a channel row).
 /// Clamping is folded into the taps so the second tap is always `i + d`:
@@ -80,11 +75,12 @@ struct ColTap {
 /// last sample becomes `(w - 2, f = 1)` â€” both yield exactly the clamped
 /// edge sample.
 ///
-/// Invariant: `i <= max` for every tap and
+/// Invariant: `idx[j] <= max` for every tap and
 /// `base + max + d + comps <= base + span <= chan.row_len()`.
 #[derive(Debug)]
 struct ColTaps {
-    taps: Vec<ColTap>,
+    idx: Vec<u32>,
+    f: Vec<f32>,
     base: usize,
     d: usize,
     max: usize,
@@ -113,10 +109,11 @@ impl ColTaps {
         let base = abs.iter().map(|t| t.0).min().unwrap_or(0);
         let max = abs.iter().map(|t| t.0 - base).max().unwrap_or(0);
         let d = if interp == Interp::Bilinear && w >= 2 { step } else { 0 };
-        let taps = abs.iter().map(|&(i, f)| ColTap { i: (i - base) as u32, f }).collect();
+        let idx = abs.iter().map(|&(i, _)| (i - base) as u32).collect();
+        let f = abs.iter().map(|&(_, f)| f).collect();
         let span = max + d + c.comps;
         debug_assert!(base + span <= c.row_len());
-        Self { taps, base, d, max, span }
+        Self { idx, f, base, d, max, span }
     }
 
     /// The bytes of row `y` of `c` the taps read.
@@ -214,18 +211,27 @@ pub(crate) struct Sampler<'a> {
 
 impl Sampler<'_> {
     /// Fills `s.ch` for output row `y`. Returns `false` if the whole row is
-    /// padding (in which case `s.ch` is left untouched).
-    pub fn row(&self, y: usize, s: &mut SampleScratch) -> bool {
+    /// padding (in which case `s.ch` is left untouched). `AVX2` selects the
+    /// explicit kernels (only true when [`crate::simd::avx2_enabled`]).
+    #[inline(always)]
+    pub fn row<const AVX2: bool>(&self, y: usize, s: &mut SampleScratch) -> bool {
         match &self.sep {
-            Some(sep) => self.row_separable(sep, y, s),
+            Some(sep) => self.row_separable::<AVX2>(sep, y, s),
             None => {
                 match self.interp {
-                    Interp::Bilinear => self.row_general::<true>(y, s),
-                    Interp::Nearest => self.row_general::<false>(y, s),
+                    Interp::Bilinear => self.row_general::<true, AVX2>(y, s),
+                    Interp::Nearest => self.row_general::<false, AVX2>(y, s),
                 }
                 true
             }
         }
+    }
+
+    /// Whether chroma must be sampled (not for gray output from Y'CbCr,
+    /// which only uses luma).
+    #[inline(always)]
+    fn needs_chroma(&self) -> bool {
+        self.color != ColorOrder::Gray
     }
 
     /// Fills `s.ch[..][..out_w]` with the padding colour.
@@ -236,7 +242,13 @@ impl Sampler<'_> {
         }
     }
 
-    fn row_separable(&self, sep: &Separable, y: usize, s: &mut SampleScratch) -> bool {
+    #[inline(always)]
+    fn row_separable<const AVX2: bool>(
+        &self,
+        sep: &Separable,
+        y: usize,
+        s: &mut SampleScratch,
+    ) -> bool {
         let main = self.src.main();
         let sy = self.m[4] * y as f32 + self.m[5];
         if outside(sy, main.h) || sep.xb == sep.xe {
@@ -250,20 +262,24 @@ impl Sampler<'_> {
         let t = RowTap::new(interp, sy, main.h);
         match &self.src {
             Src::Yuv { y: yc, chroma, shift, .. } => {
-                sample_cols::<1>(interp, yc, &sep.main, t, l0, [p0]);
-                let ct = sep.chroma.as_ref().expect("yuv source has chroma taps");
-                let g = chroma.geometry();
-                let rt = RowTap::new(interp, chroma_coord(sy, inv_scale(shift.1)), g.h);
-                match chroma {
-                    Chroma::Interleaved(c) => sample_cols::<2>(interp, c, ct, rt, l1, [p1, p2]),
-                    Chroma::Planar(u, v) => {
-                        sample_cols::<1>(interp, u, ct, rt, l1, [p1]);
-                        sample_cols::<1>(interp, v, ct, rt, l1, [p2]);
+                sample_cols::<1, AVX2>(interp, yc, &sep.main, t, l0, [p0]);
+                if self.needs_chroma() {
+                    let ct = sep.chroma.as_ref().expect("yuv source has chroma taps");
+                    let g = chroma.geometry();
+                    let rt = RowTap::new(interp, chroma_coord(sy, inv_scale(shift.1)), g.h);
+                    match chroma {
+                        Chroma::Interleaved(c) => {
+                            sample_cols::<2, AVX2>(interp, c, ct, rt, l1, [p1, p2])
+                        }
+                        Chroma::Planar(u, v) => {
+                            sample_cols::<1, AVX2>(interp, u, ct, rt, l1, [p1]);
+                            sample_cols::<1, AVX2>(interp, v, ct, rt, l1, [p2]);
+                        }
                     }
                 }
             }
-            Src::Gray(c) => sample_cols::<1>(interp, c, &sep.main, t, l0, [p0]),
-            Src::Rgb { c, .. } => sample_cols::<3>(interp, c, &sep.main, t, l0, [p0, p1, p2]),
+            Src::Gray(c) => sample_cols::<1, AVX2>(interp, c, &sep.main, t, l0, [p0]),
+            Src::Rgb { c, .. } => sample_cols::<3, AVX2>(interp, c, &sep.main, t, l0, [p0, p1, p2]),
         }
         self.convert(&s.planes, &mut s.ch, sep.xb, n);
         for (c, ch) in s.ch.iter_mut().enumerate().take(self.color.channels()) {
@@ -273,7 +289,8 @@ impl Sampler<'_> {
         true
     }
 
-    fn row_general<const BIL: bool>(&self, y: usize, s: &mut SampleScratch) {
+    #[inline(always)]
+    fn row_general<const BIL: bool, const AVX2: bool>(&self, y: usize, s: &mut SampleScratch) {
         let w = self.out_w;
         let main = self.src.main();
         let m = &self.m;
@@ -298,8 +315,9 @@ impl Sampler<'_> {
         let t = &mut s.taps;
         main.taps(BIL, &s.sx[..w], &s.sy[..w], t);
         match &self.src {
+            Src::Yuv { y: yc, .. } if !self.needs_chroma() => yc.gather::<1, AVX2>(BIL, t, [p0]),
             Src::Yuv { y: yc, chroma, shift, .. } => {
-                yc.gather::<1>(BIL, t, [p0]);
+                yc.gather::<1, AVX2>(BIL, t, [p0]);
                 let (ix, iy) = (inv_scale(shift.0), inv_scale(shift.1));
                 for (c, &l) in s.cx[..w].iter_mut().zip(&s.sx[..w]) {
                     *c = chroma_coord(l, ix);
@@ -309,19 +327,19 @@ impl Sampler<'_> {
                 }
                 chroma.geometry().taps(BIL, &s.cx[..w], &s.cy[..w], t);
                 match chroma {
-                    Chroma::Interleaved(c) => c.gather::<2>(BIL, t, [p1, p2]),
+                    Chroma::Interleaved(c) => c.gather::<2, AVX2>(BIL, t, [p1, p2]),
                     Chroma::Planar(u, v) => {
-                        u.gather::<1>(BIL, t, [p1]);
+                        u.gather::<1, AVX2>(BIL, t, [p1]);
                         // Taps embed the pitch, which may differ per plane.
                         if v.pitch != u.pitch {
                             v.taps(BIL, &s.cx[..w], &s.cy[..w], t);
                         }
-                        v.gather::<1>(BIL, t, [p2]);
+                        v.gather::<1, AVX2>(BIL, t, [p2]);
                     }
                 }
             }
-            Src::Gray(c) => c.gather::<1>(BIL, t, [p0]),
-            Src::Rgb { c, .. } => c.gather::<3>(BIL, t, [p0, p1, p2]),
+            Src::Gray(c) => c.gather::<1, AVX2>(BIL, t, [p0]),
+            Src::Rgb { c, .. } => c.gather::<3, AVX2>(BIL, t, [p0, p1, p2]),
         }
         self.convert(&s.planes, &mut s.ch, 0, w);
         let mask = &s.mask[..w];
@@ -336,6 +354,7 @@ impl Sampler<'_> {
     }
 
     /// Converts `planes[..][..n]` into `ch[..][x0..x0 + n]` (output order).
+    #[inline(always)]
     fn convert(&self, planes: &[Vec<f32>; 3], ch: &mut [Vec<f32>; 3], x0: usize, n: usize) {
         let [c0, c1, c2] = ch;
         let (c0, c1, c2) = (&mut c0[x0..x0 + n], &mut c1[x0..x0 + n], &mut c2[x0..x0 + n]);
@@ -379,6 +398,7 @@ impl Sampler<'_> {
     }
 }
 
+#[inline(always)]
 fn yuv_to_rgb(
     k: &YuvCoeffs,
     y: &[f32],
@@ -403,7 +423,7 @@ fn yuv_to_rgb(
 /// Samples the first `N` components of `c` for every column of `t` on the
 /// source rows given by `rt`, writing `out[k][i]`.
 #[inline(always)]
-fn sample_cols<const N: usize>(
+fn sample_cols<const N: usize, const AVX2: bool>(
     interp: Interp,
     c: &Chan<'_>,
     t: &ColTaps,
@@ -412,12 +432,39 @@ fn sample_cols<const N: usize>(
     out: [&mut [f32]; N],
 ) {
     assert!(N <= c.comps);
+    // Blending whole rows first is cheaper unless most of the row is skipped
+    // (strong downscale), then gather the four taps directly. The AVX2
+    // kernels always gather but keep the arithmetic order of the scalar path
+    // they replace, so results are identical.
+    let direct = t.span * DIRECT_RATIO_DEN > t.idx.len() * c.comps * DIRECT_RATIO_NUM;
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 {
+        use crate::simd::avx2;
+        let r0 = c.row_from(rt.r0, t.base);
+        let r1 = c.row_from(rt.r1, t.base);
+        if avx2::usable(t.max + t.d, r0.len().min(r1.len())) {
+            let (idx, f, d, max) = (&t.idx[..], &t.f[..], t.d, t.max);
+            // SAFETY: `AVX2` is only set after runtime detection; every
+            // `idx <= t.max` (ColTaps invariant) and bounds were checked by
+            // `usable` (reads past the plane end are clamped by the kernel).
+            unsafe {
+                match interp {
+                    Interp::Nearest => avx2::sep_nearest::<N>(r0, idx, max, out),
+                    Interp::Bilinear if direct => {
+                        avx2::sep_bilinear::<N, false>(r0, r1, idx, f, rt.f, d, max, out)
+                    }
+                    Interp::Bilinear => {
+                        avx2::sep_bilinear::<N, true>(r0, r1, idx, f, rt.f, d, max, out)
+                    }
+                }
+            }
+            return;
+        }
+    }
     match interp {
         Interp::Nearest => gather_nearest::<N>(t.row(c, rt.r0), t, out),
         Interp::Bilinear => {
-            // Blending whole rows first is cheaper unless most of the row is
-            // skipped (strong downscale), then gather the four taps directly.
-            if t.span * DIRECT_RATIO_DEN > t.taps.len() * c.comps * DIRECT_RATIO_NUM {
+            if direct {
                 gather_bilinear::<N>(t.row(c, rt.r0), t.row(c, rt.r1), rt.f, t, out);
             } else {
                 if line.len() < t.span {
@@ -445,15 +492,15 @@ fn gather_bilinear<const N: usize>(
     t: &ColTaps,
     out: [&mut [f32]; N],
 ) {
-    let n = t.taps.len();
+    let n = t.idx.len();
     let d = t.d;
-    assert!(t.max + d + N <= r0.len() && t.max + d + N <= r1.len());
+    assert!(t.max + d + N <= r0.len() && t.max + d + N <= r1.len() && t.f.len() == n);
     for o in &out {
         assert!(o.len() >= n);
     }
     let mut out = out;
-    for (i, tap) in t.taps.iter().enumerate() {
-        let a = tap.i as usize;
+    for (i, (&a, &f)) in t.idx.iter().zip(&t.f).enumerate() {
+        let a = a as usize;
         for (k, o) in out.iter_mut().enumerate() {
             // SAFETY: `a <= t.max` (ColTaps invariant) and `k < N`, so both
             // `a + k` and `a + d + k` are below `t.max + d + N`, which is at
@@ -466,8 +513,8 @@ fn gather_bilinear<const N: usize>(
                     *r1.get_unchecked(a + d + k),
                 )
             };
-            let top = lerp(p00 as f32, p01 as f32, tap.f);
-            let bot = lerp(p10 as f32, p11 as f32, tap.f);
+            let top = lerp(p00 as f32, p01 as f32, f);
+            let bot = lerp(p10 as f32, p11 as f32, f);
             o[i] = lerp(top, bot, fy);
         }
     }
@@ -485,7 +532,7 @@ fn vblend(r0: &[u8], r1: &[u8], f: f32, out: &mut [f32]) {
 /// `out[k][i] = lerp(line[t_i + k], line[t_i + d + k], f_i)`.
 #[inline(always)]
 fn hlerp<const N: usize>(line: &[f32], t: &ColTaps, out: [&mut [f32]; N]) {
-    let n = t.taps.len();
+    let n = t.idx.len();
     let d = t.d;
     // Establishes the bound the unchecked loads rely on: the largest index
     // read is `max + d + N - 1 < span == line.len()`.
@@ -494,13 +541,13 @@ fn hlerp<const N: usize>(line: &[f32], t: &ColTaps, out: [&mut [f32]; N]) {
         assert!(o.len() >= n);
     }
     let mut out = out;
-    for (i, tap) in t.taps.iter().enumerate() {
-        let a = tap.i as usize;
+    for (i, (&a, &f)) in t.idx.iter().zip(&t.f).enumerate() {
+        let a = a as usize;
         for (k, o) in out.iter_mut().enumerate() {
             // SAFETY: `a <= t.max` (ColTaps invariant) and `k < N`, so both
             // indices are below `t.max + d + N <= line.len()` (asserted).
             let (p0, p1) = unsafe { (*line.get_unchecked(a + k), *line.get_unchecked(a + d + k)) };
-            o[i] = lerp(p0, p1, tap.f);
+            o[i] = lerp(p0, p1, f);
         }
     }
 }
@@ -508,14 +555,14 @@ fn hlerp<const N: usize>(line: &[f32], t: &ColTaps, out: [&mut [f32]; N]) {
 /// `out[k][i] = row[t_i + k]` (nearest neighbour).
 #[inline(always)]
 fn gather_nearest<const N: usize>(row: &[u8], t: &ColTaps, out: [&mut [f32]; N]) {
-    let n = t.taps.len();
+    let n = t.idx.len();
     assert!(t.max + N <= row.len());
     for o in &out {
         assert!(o.len() >= n);
     }
     let mut out = out;
-    for (i, tap) in t.taps.iter().enumerate() {
-        let a = tap.i as usize;
+    for (i, &a) in t.idx.iter().enumerate() {
+        let a = a as usize;
         for (k, o) in out.iter_mut().enumerate() {
             // SAFETY: `a <= t.max` and `k < N`, so `a + k < t.max + N <=
             // row.len()` (asserted above).

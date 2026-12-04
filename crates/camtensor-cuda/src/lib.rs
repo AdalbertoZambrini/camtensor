@@ -12,7 +12,9 @@
 //! * [`CudaDevice::get`] — cached device + primary context;
 //! * [`CudaStream`], [`CudaEvent`] — asynchronous execution;
 //! * [`DeviceBuffer`], [`PinnedHostBuffer`], [`BufferPool`] — memory;
+//! * [`ipc`] — device memory shared with other processes (CUDA VMM);
 //! * [`Preprocessor`] — fused resize / colour conversion / normalisation;
+//! * [`ImageStatsKernel`] — sharpness / brightness statistics of image batches;
 //! * [`nvdec`] — safe NVDEC parser and decoder wrappers.
 //!
 //! All objects use the device's primary context, shared with the CUDA
@@ -22,6 +24,8 @@
 
 pub mod device;
 mod error;
+pub mod image_stats;
+pub mod ipc;
 pub mod memory;
 pub mod module;
 pub mod nvdec;
@@ -30,6 +34,7 @@ pub mod stream;
 pub mod sys;
 
 pub use device::{ContextGuard, CudaDevice, device_count};
+pub use image_stats::{ImageStatsKernel, STATS_PER_IMAGE, StatsInput};
 pub use memory::{BufferPool, DeviceBuffer, PinnedHostBuffer};
 pub use module::{Function, LaunchConfig, Module};
 pub use preprocess::{Preprocessor, SampleItem, SourceImage};

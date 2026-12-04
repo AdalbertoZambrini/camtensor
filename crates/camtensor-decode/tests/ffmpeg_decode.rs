@@ -10,7 +10,8 @@ mod common;
 use std::collections::HashSet;
 
 use camtensor_core::{
-    Codec, ColorMatrix, ColorRange, DecoderPref, Device, Error, PixelFormat, StreamParams,
+    Codec, ColorMatrix, ColorRange, DecodePolicy, DecodeSize, DecoderPref, Device, Error,
+    PixelFormat, StreamParams,
 };
 use camtensor_decode::ffmpeg::FfmpegDecoder;
 use camtensor_decode::{Decoder, DecoderKind, DecoderOptions};
@@ -437,6 +438,26 @@ fn open_dispatch_prefers_ffmpeg_on_cpu() {
             StreamParams { codec, width: 0, height: 0, extradata: Default::default(), fps: None };
         let d = camtensor_decode::open(&p, &opts).unwrap();
         assert_eq!(d.kind(), DecoderKind::Ffmpeg);
+    }
+}
+
+/// CPU decoders accept a decode-size policy and ignore it: frames keep the
+/// stream resolution and carry no `scaled_from`.
+#[test]
+fn cpu_decoders_ignore_decode_size() {
+    let spec = h264("h264_nob_720", SRC_720, "-bf 0");
+    let Some(m) = setup("cpu_decoders_ignore_decode_size", &spec) else { return };
+    let opts = DecoderOptions {
+        pref: DecoderPref::Cpu,
+        device: Device::Cpu,
+        decode_size: DecodePolicy::new("320x320".parse::<DecodeSize>().unwrap(), [], None),
+        ..Default::default()
+    };
+    let mut dec = camtensor_decode::open(&params(&m), &opts).unwrap();
+    let frames = decode_all(dec.as_mut(), &m.packets[..5], |_| true).unwrap();
+    assert_eq!(frames.len(), 5);
+    for f in &frames {
+        assert_eq!((f.desc.width, f.desc.height, f.scaled_from), (1280, 720, None));
     }
 }
 

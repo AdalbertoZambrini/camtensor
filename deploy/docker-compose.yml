@@ -1,8 +1,10 @@
 # MediaMTX + simulated cameras + the camtensor service.
 #
 #   scripts/fetch-test-media.sh --quick          # media in testdata/media
+#   export CAMTENSOR_TOKEN=$(openssl rand -hex 24) # the service listens on the
+#                                                  # container network: a token is required
 #   docker compose -f deploy/docker-compose.yml up -d --build
-#   curl http://127.0.0.1:7070/v1/stats          # camtensor statistics
+#   curl -H "Authorization: Bearer $CAMTENSOR_TOKEN" http://127.0.0.1:7070/v1/stats
 #   docker compose -f deploy/docker-compose.yml down
 #
 # NVIDIA GPU (NVDEC + CUDA), with the NVIDIA Container Toolkit or Docker
@@ -76,6 +78,9 @@ services:
     restart: unless-stopped
     depends_on: [mediamtx]
     # Default config: every MediaMTX path -> "detector" output (deploy/camtensor.yaml).
+    environment:
+      # REST, WebSocket and data plane require this bearer token.
+      CAMTENSOR_TOKEN: ${CAMTENSOR_TOKEN:?set CAMTENSOR_TOKEN (16+ characters, e.g. openssl rand -hex 24)}
     volumes:
       - ./camtensor.yaml:/config/camtensor.yaml:ro
     # Shared memory for the data plane; clients in other containers need the

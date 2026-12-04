@@ -20,7 +20,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-COLS, ROWS = 92, 30
+COLS, ROWS = 92, 32
 BG = (13, 17, 23)
 BAR = (22, 27, 34)
 TEXT = (230, 237, 243)
@@ -167,7 +167,7 @@ def main():
         emit(1600)
     frames[-1] = (frames[-1][0], 5000)
 
-    palette = frames[-1][0].quantize(colors=48, method=Image.Quantize.MEDIANCUT)
+    palette = frames[-1][0].quantize(colors=160, method=Image.Quantize.MEDIANCUT)
     imgs = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f, _ in frames]
     imgs[0].save(
         a.out, save_all=True, append_images=imgs[1:], duration=[d for _, d in frames],

@@ -16,15 +16,22 @@ pub struct FrameMeta {
     pub pts: i64,
     /// `true` if decoded from a keyframe.
     pub keyframe: bool,
-    /// Source (decoded) frame width.
+    /// Source (camera) picture width. With decode-time scaling this is the
+    /// original width, not the size of the decoded frame.
     pub src_width: u32,
-    /// Source (decoded) frame height.
+    /// Source (camera) picture height, see `src_width`.
     pub src_height: u32,
-    /// Continuous `dst_from_src` transform used to build this image. Use
+    /// Continuous `dst_from_src` transform used to build this image, from
+    /// original source pixels (decode-time scaling is composed in). Use
     /// [`FrameMeta::to_source`] to map detections back to source pixels.
     pub transform: Affine2,
     /// Camera capture time from RTCP (ns since Unix epoch), if known.
     pub capture_time_ns: Option<u64>,
+    /// RTP timestamp of the frame as sent by the camera or RTSP server
+    /// (the 32-bit wire value; RTSP sources only). Viewers that receive the
+    /// same RTP stream can match frames with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtp_timestamp: Option<u32>,
     /// When the packet was received (ns since Unix epoch).
     pub recv_time_ns: u64,
     /// When the image was ready in the tensor (ns since Unix epoch).

@@ -2,6 +2,8 @@
 //!
 //! ```text
 //! cargo run -p camtensor-ingest --example probe -- rtsp://127.0.0.1:8554/cam1 [seconds] [--udp]
+//! cargo run -p camtensor-ingest --example probe -- rtsps://cam:322/s [--fingerprint=AB:..|--ca=ca.pem|--insecure]
+//! cargo run -p camtensor-ingest --example probe -- "onvif://user:pass@cam/?profile=0"
 //! ```
 
 use std::time::{Duration, Instant};
@@ -47,6 +49,16 @@ async fn main() {
     let mut cfg = SourceConfig::new("probe", url);
     if args.iter().any(|a| a == "--udp") {
         cfg.transport = Transport::Udp;
+    }
+    // RTSPS: --fingerprint=<sha256> pins the certificate, --insecure skips checks.
+    for a in &args {
+        if let Some(fp) = a.strip_prefix("--fingerprint=") {
+            cfg.tls.fingerprint = Some(fp.to_owned());
+        } else if let Some(ca) = a.strip_prefix("--ca=") {
+            cfg.tls.ca = Some(ca.to_owned());
+        } else if a == "--insecure" {
+            cfg.tls.verify = false;
+        }
     }
     let (tx, mut rx) = mpsc::channel(512);
     let handle = RtspSource::spawn(&tokio::runtime::Handle::current(), cfg, tx);

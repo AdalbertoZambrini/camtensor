@@ -1,52 +1,71 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 280" width="880" height="280" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" role="img" aria-labelledby="ttl desc">
-<title id="ttl">camtensor vs OpenCV, 16 cameras 1080p25 H.264</title>
-<desc id="desc">OpenCV + NumPy: 156 images/s, 762% CPU; camtensor · CPU decode: 389 images/s, 454% CPU; camtensor · NVDEC: 400 images/s, 25% CPU</desc>
-<rect width="880" height="280" rx="8" fill="#fcfcfb"/>
-<rect x="16" y="101.0" width="10" height="10" rx="2" fill="#2a78d6"/>
-<text x="32" y="110.5" font-size="13" fill="#0b0b0b">OpenCV + NumPy</text>
-<rect x="16" y="145.0" width="10" height="10" rx="2" fill="#eb6834"/>
-<text x="32" y="154.5" font-size="13" fill="#0b0b0b">camtensor · CPU decode</text>
-<rect x="16" y="189.0" width="10" height="10" rx="2" fill="#1baf7a"/>
-<text x="32" y="198.5" font-size="13" fill="#0b0b0b">camtensor · NVDEC</text>
-<text x="200" y="50" font-size="14" font-weight="600" fill="#0b0b0b">Images per second</text>
-<text x="200" y="68" font-size="12" fill="#52514e">higher is better</text>
-<line x1="200.0" y1="80" x2="200.0" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="200.0" y="232" font-size="11" fill="#8a8984" text-anchor="middle">0</text>
-<line x1="257.7" y1="80" x2="257.7" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="257.7" y="232" font-size="11" fill="#8a8984" text-anchor="middle">100</text>
-<line x1="315.4" y1="80" x2="315.4" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="315.4" y="232" font-size="11" fill="#8a8984" text-anchor="middle">200</text>
-<line x1="373.1" y1="80" x2="373.1" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="373.1" y="232" font-size="11" fill="#8a8984" text-anchor="middle">300</text>
-<line x1="430.8" y1="80" x2="430.8" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="430.8" y="232" font-size="11" fill="#8a8984" text-anchor="middle">400</text>
-<line x1="488.5" y1="80" x2="488.5" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="488.5" y="232" font-size="11" fill="#8a8984" text-anchor="middle">500</text>
-<path d="M200,95.0 H286.0 Q290.0,95.0 290.0,99.0 V113.0 Q290.0,117.0 286.0,117.0 H200 Z" fill="#2a78d6"/>
-<path d="M200,139.0 H420.4230769230769 Q424.4230769230769,139.0 424.4230769230769,143.0 V157.0 Q424.4230769230769,161.0 420.4230769230769,161.0 H200 Z" fill="#eb6834"/>
-<path d="M200,183.0 H426.7692307692308 Q430.7692307692308,183.0 430.7692307692308,187.0 V201.0 Q430.7692307692308,205.0 426.7692307692308,205.0 H200 Z" fill="#1baf7a"/>
-<line x1="430.8" y1="80" x2="430.8" y2="216" stroke="#52514e" stroke-width="1.5" stroke-dasharray="4 3"/>
-<text x="434.8" y="82" font-size="11" fill="#52514e">real time (16 × 25 fps)</text>
-<text x="296.0" y="110.5" font-size="13" font-weight="600" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="4" paint-order="stroke" stroke-linejoin="round">156</text>
-<text x="430.4" y="154.5" font-size="13" font-weight="600" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="4" paint-order="stroke" stroke-linejoin="round">389</text>
-<text x="436.8" y="198.5" font-size="13" font-weight="600" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="4" paint-order="stroke" stroke-linejoin="round">400</text>
-<text x="560" y="50" font-size="14" font-weight="600" fill="#0b0b0b">CPU (100% = one core)</text>
-<text x="560" y="68" font-size="12" fill="#52514e">lower is better</text>
-<line x1="560.0" y1="80" x2="560.0" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="560.0" y="232" font-size="11" fill="#8a8984" text-anchor="middle">0%</text>
-<line x1="635.0" y1="80" x2="635.0" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="635.0" y="232" font-size="11" fill="#8a8984" text-anchor="middle">250%</text>
-<line x1="710.0" y1="80" x2="710.0" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="710.0" y="232" font-size="11" fill="#8a8984" text-anchor="middle">500%</text>
-<line x1="785.0" y1="80" x2="785.0" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="785.0" y="232" font-size="11" fill="#8a8984" text-anchor="middle">750%</text>
-<line x1="860.0" y1="80" x2="860.0" y2="216" stroke="#e6e5e0" stroke-width="1"/>
-<text x="860.0" y="232" font-size="11" fill="#8a8984" text-anchor="middle">1000%</text>
-<path d="M560,95.0 H784.6 Q788.6,95.0 788.6,99.0 V113.0 Q788.6,117.0 784.6,117.0 H560 Z" fill="#2a78d6"/>
-<path d="M560,139.0 H692.2 Q696.2,139.0 696.2,143.0 V157.0 Q696.2,161.0 692.2,161.0 H560 Z" fill="#eb6834"/>
-<path d="M560,183.0 H563.75 Q567.5,183.0 567.5,186.75 V201.25 Q567.5,205.0 563.75,205.0 H560 Z" fill="#1baf7a"/>
-<text x="794.6" y="110.5" font-size="13" font-weight="600" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="4" paint-order="stroke" stroke-linejoin="round">762%</text>
-<text x="702.2" y="154.5" font-size="13" font-weight="600" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="4" paint-order="stroke" stroke-linejoin="round">454%</text>
-<text x="573.5" y="198.5" font-size="13" font-weight="600" fill="#0b0b0b" stroke="#fcfcfb" stroke-width="4" paint-order="stroke" stroke-linejoin="round">25%</text>
-<text x="16" y="266" font-size="11" fill="#8a8984">16 RTSP cameras · 1080p25 H.264 · output 640×640 f16 batches · i9-14900HX + RTX 5070 Laptop · details in docs/benchmarks.md</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 470" width="880" height="470" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" role="img" aria-labelledby="ttl desc">
+<title id="ttl">OpenCV, camtensor v0.1.0 and camtensor v0.2.0 on 1080p25 H.264 cameras</title>
+<desc id="desc">CPU decode, OpenCV + NumPy: 206 images/s, 1,284% CPU; CPU decode, camtensor v0.1.0: 400 images/s, 378% CPU; CPU decode, camtensor v0.2.0: 400 images/s, 356% CPU; NVDEC, camtensor v0.1.0: 400 images/s, 17% CPU; NVDEC, camtensor v0.2.0: 400 images/s, 12% CPU. NVDEC: 16 cameras, camtensor v0.1.0: 17% CPU, 944 MiB of GPU memory; 16 cameras, camtensor v0.2.0: 12% CPU, 796 MiB of GPU memory; 32 cameras, camtensor v0.1.0: 30% CPU, 2,104 MiB of GPU memory; 32 cameras, camtensor v0.2.0: 23% CPU, 1,441 MiB of GPU memory; 48 cameras, camtensor v0.1.0: 46% CPU, 3,138 MiB of GPU memory; 48 cameras, camtensor v0.2.0: 35% CPU, 2,122 MiB of GPU memory</desc>
+<rect width="880" height="470" rx="8" fill="#fcfcfb"/>
+<rect x="24" y="20" width="10" height="10" rx="2" fill="#257de0"/>
+<text x="40" y="29.5" font-size="13" font-weight="400" fill="#0b0b0b">OpenCV + NumPy</text>
+<rect x="174" y="20" width="10" height="10" rx="2" fill="#f47230"/>
+<text x="190" y="29.5" font-size="13" font-weight="400" fill="#0b0b0b">camtensor v0.1.0</text>
+<rect x="324" y="20" width="10" height="10" rx="2" fill="#00b894"/>
+<text x="340" y="29.5" font-size="13" font-weight="400" fill="#0b0b0b">camtensor v0.2.0</text>
+<text x="24" y="66" font-size="15" font-weight="600" fill="#0b0b0b">16 cameras, real time is 400 images/s</text>
+<text x="128" y="94" font-size="13" font-weight="600" fill="#0b0b0b">Images per second<tspan font-weight="400" fill="#52514e"> · higher is better</tspan></text>
+<text x="520" y="94" font-size="13" font-weight="600" fill="#0b0b0b">CPU, 100% = one core<tspan font-weight="400" fill="#52514e"> · lower is better</tspan></text>
+<text x="24" y="138.5" font-size="13" font-weight="400" fill="#0b0b0b">CPU decode</text>
+<path d="M128,108 H263.1 Q267.1,108 267.1,112 V120 Q267.1,124 263.1,124 H128 Z" fill="#257de0"/>
+<text x="273.1" y="120.5" font-size="12" font-weight="600" fill="#0b0b0b">206</text>
+<path d="M520,108 H786.0 Q790.0,108 790.0,112 V120 Q790.0,124 786.0,124 H520 Z" fill="#257de0"/>
+<text x="796" y="120.5" font-size="12" font-weight="600" fill="#0b0b0b">1,284%</text>
+<path d="M128,126 H394.0 Q398.0,126 398.0,130 V138 Q398.0,142 394.0,142 H128 Z" fill="#f47230"/>
+<text x="404" y="138.5" font-size="12" font-weight="600" fill="#0b0b0b">400</text>
+<path d="M520,126 H595.5 Q599.5,126 599.5,130 V138 Q599.5,142 595.5,142 H520 Z" fill="#f47230"/>
+<text x="605.5" y="138.5" font-size="12" font-weight="600" fill="#0b0b0b">378%</text>
+<path d="M128,144 H394.0 Q398.0,144 398.0,148 V156 Q398.0,160 394.0,160 H128 Z" fill="#00b894"/>
+<text x="404" y="156.5" font-size="12" font-weight="600" fill="#0b0b0b">400</text>
+<path d="M520,144 H590.9 Q594.9,144 594.9,148 V156 Q594.9,160 590.9,160 H520 Z" fill="#00b894"/>
+<text x="600.9" y="156.5" font-size="12" font-weight="600" fill="#0b0b0b">356%</text>
+<text x="24" y="195.5" font-size="13" font-weight="400" fill="#0b0b0b">NVDEC</text>
+<path d="M128,174 H394.0 Q398.0,174 398.0,178 V186 Q398.0,190 394.0,190 H128 Z" fill="#f47230"/>
+<text x="404" y="186.5" font-size="12" font-weight="600" fill="#0b0b0b">400</text>
+<path d="M520,174 H521.8 Q523.6,174 523.6,175.787 V188.213 Q523.6,190 521.8,190 H520 Z" fill="#f47230"/>
+<text x="529.6" y="186.5" font-size="12" font-weight="600" fill="#0b0b0b">17%</text>
+<path d="M128,192 H394.0 Q398.0,192 398.0,196 V204 Q398.0,208 394.0,208 H128 Z" fill="#00b894"/>
+<text x="404" y="204.5" font-size="12" font-weight="600" fill="#0b0b0b">400</text>
+<path d="M520,192 H521.5 Q523.0,192 523.0,193.5 V206.5 Q523.0,208 521.5,208 H520 Z" fill="#00b894"/>
+<text x="529" y="204.5" font-size="12" font-weight="600" fill="#0b0b0b">12%</text>
+<line x1="127.5" y1="104" x2="127.5" y2="212" stroke="#c9c8c2"/>
+<line x1="519.5" y1="104" x2="519.5" y2="212" stroke="#c9c8c2"/>
+<text x="24" y="252" font-size="15" font-weight="600" fill="#0b0b0b">NVDEC, every camera in real time</text>
+<text x="128" y="280" font-size="13" font-weight="600" fill="#0b0b0b">CPU, 100% = one core<tspan font-weight="400" fill="#52514e"> · lower is better</tspan></text>
+<text x="520" y="280" font-size="13" font-weight="600" fill="#0b0b0b">GPU memory<tspan font-weight="400" fill="#52514e"> · lower is better</tspan></text>
+<text x="24" y="315.5" font-size="13" font-weight="400" fill="#0b0b0b">16 cameras</text>
+<path d="M128,294 H223.8 Q227.8,294 227.8,298 V306 Q227.8,310 223.8,310 H128 Z" fill="#f47230"/>
+<text x="233.8" y="306.5" font-size="12" font-weight="600" fill="#0b0b0b">17%</text>
+<path d="M520,294 H597.2 Q601.2,294 601.2,298 V306 Q601.2,310 597.2,310 H520 Z" fill="#f47230"/>
+<text x="607.2" y="306.5" font-size="12" font-weight="600" fill="#0b0b0b">944 MiB</text>
+<path d="M128,312 H194.4 Q198.4,312 198.4,316 V324 Q198.4,328 194.4,328 H128 Z" fill="#00b894"/>
+<text x="204.4" y="324.5" font-size="12" font-weight="600" fill="#0b0b0b">12%</text>
+<path d="M520,312 H584.5 Q588.5,312 588.5,316 V324 Q588.5,328 584.5,328 H520 Z" fill="#00b894"/>
+<text x="594.5" y="324.5" font-size="12" font-weight="600" fill="#0b0b0b">796 MiB</text>
+<text x="24" y="363.5" font-size="13" font-weight="400" fill="#0b0b0b">32 cameras</text>
+<path d="M128,342 H300.1 Q304.1,342 304.1,346 V354 Q304.1,358 300.1,358 H128 Z" fill="#f47230"/>
+<text x="310.1" y="354.5" font-size="12" font-weight="600" fill="#0b0b0b">30%</text>
+<path d="M520,342 H697.0 Q701.0,342 701.0,346 V354 Q701.0,358 697.0,358 H520 Z" fill="#f47230"/>
+<text x="707" y="354.5" font-size="12" font-weight="600" fill="#0b0b0b">2,104 MiB</text>
+<path d="M128,360 H259.0 Q263.0,360 263.0,364 V372 Q263.0,376 259.0,376 H128 Z" fill="#00b894"/>
+<text x="269" y="372.5" font-size="12" font-weight="600" fill="#0b0b0b">23%</text>
+<path d="M520,360 H640.0 Q644.0,360 644.0,364 V372 Q644.0,376 640.0,376 H520 Z" fill="#00b894"/>
+<text x="650" y="372.5" font-size="12" font-weight="600" fill="#0b0b0b">1,441 MiB</text>
+<text x="24" y="411.5" font-size="13" font-weight="400" fill="#0b0b0b">48 cameras</text>
+<path d="M128,390 H394.0 Q398.0,390 398.0,394 V402 Q398.0,406 394.0,406 H128 Z" fill="#f47230"/>
+<text x="404" y="402.5" font-size="12" font-weight="600" fill="#0b0b0b">46%</text>
+<path d="M520,390 H786.0 Q790.0,390 790.0,394 V402 Q790.0,406 786.0,406 H520 Z" fill="#f47230"/>
+<text x="796" y="402.5" font-size="12" font-weight="600" fill="#0b0b0b">3,138 MiB</text>
+<path d="M128,408 H329.4 Q333.4,408 333.4,412 V420 Q333.4,424 329.4,424 H128 Z" fill="#00b894"/>
+<text x="339.4" y="420.5" font-size="12" font-weight="600" fill="#0b0b0b">35%</text>
+<path d="M520,408 H698.6 Q702.6,408 702.6,412 V420 Q702.6,424 698.6,424 H520 Z" fill="#00b894"/>
+<text x="708.6" y="420.5" font-size="12" font-weight="600" fill="#0b0b0b">2,122 MiB</text>
+<line x1="127.5" y1="290" x2="127.5" y2="428" stroke="#c9c8c2"/>
+<line x1="519.5" y1="290" x2="519.5" y2="428" stroke="#c9c8c2"/>
+<text x="24" y="454" font-size="11" font-weight="400" fill="#52514e">RTSP 1080p25 H.264 to 640×640 batches · i9-14900HX, RTX 5070 Laptop · medians of 3 or more runs · details in docs/benchmarks.md</text>
 </svg>

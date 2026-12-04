@@ -74,6 +74,8 @@ pub struct EncodedPacket {
     pub recv_time_ns: u64,
     /// Wall-clock capture time derived from RTCP sender reports, if known.
     pub capture_time_ns: Option<u64>,
+    /// RTP timestamp (32-bit wire value) of the access unit, RTSP only.
+    pub rtp_timestamp: Option<u32>,
     /// `true` if the source detected data loss right before this packet.
     pub loss: bool,
 }

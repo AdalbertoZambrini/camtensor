@@ -18,8 +18,12 @@ published once a patched release is available.
 
 - camtensor connects to RTSP servers and parses untrusted bitstreams; parser
   crashes or memory-safety problems in those paths are in scope.
-- The service control plane (`camtensor serve`) has **no authentication** and
-  binds to `127.0.0.1` by default. Do not expose it to untrusted networks
-  without a reverse proxy that adds authentication.
-- Credentials in stream URLs are redacted from statistics and logs; report
-  any place where they leak.
+- The service (`camtensor serve`) binds to `127.0.0.1` by default. With a
+  token (`--token-file` / `CAMTENSOR_TOKEN`) every REST request, metadata
+  WebSocket and data-plane session must present it; without one, binding a
+  non-loopback address is refused unless `--insecure` is passed. The REST
+  API can use HTTPS and mutual TLS (`--tls-cert`, `--tls-key`,
+  `--tls-client-ca`). The data plane is plain TCP: keep it on loopback or a
+  trusted network. See [docs/service.md](docs/service.md).
+- Credentials in stream URLs are redacted from REST responses, errors and
+  logs; report any place where they leak.

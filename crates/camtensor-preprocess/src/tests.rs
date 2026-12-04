@@ -426,6 +426,40 @@ fn rayon_matches_single_threaded() {
     }
 }
 
+/// The AVX2 build of the row pipeline must produce exactly the bytes of the
+/// scalar build, including rows whose taps reach the last bytes of a tightly
+/// packed buffer (where the kernels clamp their 32-bit loads).
+#[test]
+fn simd_matches_scalar_bitwise() {
+    if !crate::simd::avx2_enabled() {
+        eprintln!("skipping: AVX2/F16C not available (or CAMTENSOR_NO_SIMD set)");
+        return;
+    }
+    let mut rng = Rng(0x51_3D);
+    for case in 0..1200 {
+        let format = FORMATS[case % FORMATS.len()];
+        let (sw, sh) = (rng.range(1, 90) as u32, rng.range(1, 60) as u32);
+        let (ow, oh) = (rng.range(1, 70) as u32, rng.range(1, 40) as u32);
+        let color = ColorSpec {
+            range: rng.pick(&[ColorRange::Limited, ColorRange::Full]),
+            matrix: rng.pick(&[ColorMatrix::Bt601, ColorMatrix::Bt709]),
+        };
+        let padded = rng.below(2) == 0;
+        let (desc, data) = frame_with(&mut rng, sw, sh, format, color, padded, |r| r.next() as u8);
+        let spec = random_spec(&mut rng, ow, oh);
+        let (m, kind) = random_matrix(&mut rng, (sw, sh), &spec);
+        let mut outs = [vec![0u8; spec.image_bytes()], vec![1u8; spec.image_bytes()]];
+        for (o, avx2) in outs.iter_mut().zip([false, true]) {
+            crate::preprocess_impl(&desc, &data, &m, &spec, o, Parallelism::Single, avx2)
+                .expect("preprocess");
+        }
+        assert!(
+            outs[0] == outs[1],
+            "case {case}: {format:?} {sw}x{sh} padded={padded} -> {ow}x{oh} {kind} {m:?} {spec:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Known values
 // ---------------------------------------------------------------------------

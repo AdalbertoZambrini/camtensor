@@ -1,0 +1,225 @@
+<!doctype html>
+<!--
+  camtensor metadata overlay.
+
+  Plays a camera through MediaMTX (WebRTC / WHEP, video untouched) and draws
+  the detections camtensor publishes on its metadata WebSocket on top of it.
+
+  Open it from disk or any static server and pass parameters in the URL:
+
+    overlay.html?whep=http://127.0.0.1:8889/cam1/whep
+                &ws=ws://127.0.0.1:7072/v1/streams/cam1/metadata
+                &token=...          (if the WebSocket needs one)
+                &sync=auto          (auto | rtp | capture | latest)
+                &delay=0            (ms added to "latest" mode)
+
+  Frame matching: for every displayed frame, requestVideoFrameCallback gives
+  the frame's RTP timestamp (Chrome/Edge, WebRTC) and capture time. The
+  overlay keeps the last messages in a short buffer and draws the one whose
+  rtp_timestamp equals the frame's (exact), else the one whose capture_time
+  is closest (needs RTCP sender reports end to end), else the latest one.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>camtensor overlay</title>
+<style>
+  :root { color-scheme: dark; --bg: #0f1115; --panel: #171a21; --fg: #e6e6e6; --muted: #8a93a3; --accent: #4cc2ff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 16px; background: var(--panel); }
+  header input { background: #0b0d11; color: var(--fg); border: 1px solid #2a2f3a; border-radius: 6px; padding: 6px 8px; min-width: 260px; flex: 1; }
+  header select, header button { background: #0b0d11; color: var(--fg); border: 1px solid #2a2f3a; border-radius: 6px; padding: 6px 10px; }
+  header button { cursor: pointer; border-color: var(--accent); }
+  #stage { position: relative; width: 100%; max-width: 1280px; margin: 12px auto; padding: 0 16px; }
+  video { width: 100%; display: block; background: #000; border-radius: 6px; }
+  canvas { position: absolute; left: 16px; top: 0; pointer-events: none; }
+  #status { max-width: 1280px; margin: 0 auto; padding: 0 16px 16px; color: var(--muted); font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>
+  <input id="whep" placeholder="WHEP URL, e.g. http://127.0.0.1:8889/cam1/whep">
+  <input id="ws" placeholder="Metadata WebSocket, e.g. ws://127.0.0.1:7072/v1/streams/cam1/metadata">
+  <input id="token" type="password" placeholder="token (optional)" style="min-width:140px;flex:0">
+  <select id="sync" title="frame matching">
+    <option value="auto">sync: auto</option>
+    <option value="rtp">sync: RTP timestamp</option>
+    <option value="capture">sync: capture time</option>
+    <option value="latest">sync: latest</option>
+  </select>
+  <button id="go">Connect</button>
+</header>
+<div id="stage">
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="overlay"></canvas>
+</div>
+<div id="status">idle</div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+for (const k of ["whep", "ws", "token", "sync"]) if (params.get(k)) $(k).value = params.get(k);
+const delayMs = Number(params.get("delay") || 0);
+
+const BUFFER_MS = 5000;      // metadata kept for matching
+const CAPTURE_TOLERANCE = 25; // ms, about half a frame at 25 fps
+const video = $("video"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+
+// Exposed for debugging / measurements from the console.
+const state = window.ctOverlay = {
+  messages: [],            // recent metadata messages, oldest first
+  frames: [],              // last frames: {rtp, captureMs, receiveMs, matched, mode}
+  counts: { exact: 0, capture: 0, latest: 0, none: 0 },
+  lastMeta: null, pc: null, ws: null,
+};
+
+function log(msg) { $("status").textContent = msg; }
+
+// ---------- WebRTC (WHEP) ----------
+async function startWhep(url) {
+  if (state.pc) state.pc.close();
+  const pc = state.pc = new RTCPeerConnection();
+  pc.addTransceiver("video", { direction: "recvonly" });
+  pc.addTransceiver("audio", { direction: "recvonly" });
+  pc.ontrack = (ev) => { if (ev.track.kind === "video") video.srcObject = ev.streams[0] || new MediaStream([ev.track]); };
+  await pc.setLocalDescription(await pc.createOffer());
+  // Wait (briefly) for ICE candidates so the offer is complete.
+  await new Promise((resolve) => {
+    if (pc.iceGatheringState === "complete") return resolve();
+    const t = setTimeout(resolve, 1500);
+    pc.addEventListener("icegatheringstatechange", () => {
+      if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); }
+    });
+  });
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/sdp" }, body: pc.localDescription.sdp });
+  if (!res.ok) throw new Error(`WHEP ${res.status}: ${await res.text()}`);
+  await pc.setRemoteDescription({ type: "answer", sdp: await res.text() });
+}
+
+// ---------- Metadata WebSocket ----------
+function startWs(url, token) {
+  if (state.ws) state.ws.close();
+  const u = new URL(url);
+  if (token) u.searchParams.set("access_token", token); // browsers cannot set headers on WebSockets
+  const ws = state.ws = new WebSocket(u);
+  ws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.type !== "objects") return;
+    m._arrival = performance.now();
+    m._captureMs = m.capture_time_ns != null ? m.capture_time_ns / 1e6 : null;
+    state.messages.push(m);
+    const cutoff = performance.now() - BUFFER_MS;
+    while (state.messages.length && state.messages[0]._arrival < cutoff) state.messages.shift();
+  };
+  ws.onclose = (ev) => { if (state.ws === ws) setTimeout(() => startWs(url, token), 1000); log(`metadata socket closed (${ev.code}), retrying`); };
+}
+
+// ---------- Frame matching ----------
+function pick(md) {
+  const mode = $("sync").value;
+  const msgs = state.messages;
+  if (!msgs.length) return [null, "none"];
+  if ((mode === "auto" || mode === "rtp") && md.rtpTimestamp !== undefined) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i].rtp_timestamp === md.rtpTimestamp) return [msgs[i], "exact"];
+    }
+    if (mode === "rtp") return [null, "none"];
+  }
+  if ((mode === "auto" || mode === "capture") && md.captureTime !== undefined) {
+    const frameMs = performance.timeOrigin + md.captureTime; // Unix epoch ms
+    let best = null, bestD = Infinity;
+    for (const m of msgs) {
+      if (m._captureMs == null) continue;
+      const d = Math.abs(m._captureMs - frameMs);
+      if (d < bestD) { best = m; bestD = d; }
+    }
+    if (best && bestD <= CAPTURE_TOLERANCE) return [best, "capture"];
+    if (mode === "capture") return [null, "none"];
+  }
+  // Latest message old enough (optional delay to line up with video latency).
+  const now = performance.now();
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (now - msgs[i]._arrival >= delayMs) return [msgs[i], "latest"];
+  }
+  return [msgs[0], "latest"];
+}
+
+function color(o) {
+  const key = String(o.track_id ?? o.class ?? "");
+  let h = 0;
+  for (const c of key) h = (h * 31 + c.charCodeAt(0)) % 360;
+  return `hsl(${h} 90% 60%)`;
+}
+
+function draw(m) {
+  const rect = video.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.style.width = rect.width + "px";
+  canvas.style.height = rect.height + "px";
+  canvas.width = Math.round(rect.width * dpr);
+  canvas.height = Math.round(rect.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+  if (!m || !video.videoWidth) return;
+  // The video is letterboxed inside the element (object-fit: contain).
+  const s = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
+  const w = video.videoWidth * s, h = video.videoHeight * s;
+  const ox = (rect.width - w) / 2, oy = (rect.height - h) / 2;
+  ctx.lineWidth = 2;
+  ctx.font = "12px system-ui, sans-serif";
+  for (const o of m.objects) {
+    const [x, y, bw, bh] = o.box;
+    const c = color(o);
+    ctx.strokeStyle = c;
+    ctx.strokeRect(ox + x * w, oy + y * h, bw * w, bh * h);
+    const label = [o.class, o.score != null ? o.score.toFixed(2) : null, o.track_id != null ? "#" + o.track_id : null]
+      .filter((v) => v != null).join(" ");
+    if (label) {
+      const tw = ctx.measureText(label).width + 8;
+      ctx.fillStyle = c;
+      ctx.fillRect(ox + x * w, oy + y * h - 16, tw, 16);
+      ctx.fillStyle = "#000";
+      ctx.fillText(label, ox + x * w + 4, oy + y * h - 4);
+    }
+    ctx.fillStyle = c;
+    for (const k of o.keypoints || []) {
+      ctx.beginPath();
+      ctx.arc(ox + k[0] * w, oy + k[1] * h, 3, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+  }
+}
+
+function onFrame(now, md) {
+  const [m, mode] = pick(md);
+  state.counts[mode]++;
+  state.frames.push({ rtp: md.rtpTimestamp, captureMs: md.captureTime !== undefined ? performance.timeOrigin + md.captureTime : null,
+                      receiveMs: md.receiveTime !== undefined ? performance.timeOrigin + md.receiveTime : null,
+                      matched: m ? m.rtp_timestamp : null, mode });
+  if (state.frames.length > 300) state.frames.shift();
+  draw(m);
+  const c = state.counts, last = state.messages[state.messages.length - 1];
+  log(`frame rtp=${md.rtpTimestamp ?? "n/a"} capture=${md.captureTime !== undefined ? "yes" : "n/a"}  ` +
+      `last message rtp=${last ? last.rtp_timestamp : "-"} seq=${last ? last.seq : "-"}  ` +
+      `match=${mode}\nexact ${c.exact} | capture ${c.capture} | latest ${c.latest} | none ${c.none}  ` +
+      `buffer ${state.messages.length} msgs`);
+  video.requestVideoFrameCallback(onFrame);
+}
+
+$("go").onclick = async () => {
+  try {
+    if ($("ws").value) startWs($("ws").value, $("token").value);
+    if ($("whep").value) await startWhep($("whep").value);
+    if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) video.requestVideoFrameCallback(onFrame);
+    else log("requestVideoFrameCallback is not supported: drawing is not synchronised");
+  } catch (e) {
+    log(String(e));
+  }
+};
+window.addEventListener("resize", () => draw(null));
+if (params.get("whep") || params.get("ws")) $("go").click();
+</script>
+</body>
+</html>

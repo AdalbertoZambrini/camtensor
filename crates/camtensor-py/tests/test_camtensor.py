@@ -6,6 +6,7 @@ otherwise it is skipped.
 """
 
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -32,7 +33,27 @@ FFMPEG = tool("CAMTENSOR_FFMPEG", r"C:\mediamtx-ffmpeg\ffmpeg\bin\ffmpeg.exe", "
 def test_version_and_capabilities():
     assert ct.__version__ == ct.version()
     caps = ct.capabilities()
-    assert set(caps) >= {"cuda", "ffmpeg", "jpeg"}
+    assert set(caps) >= {"cuda", "ffmpeg", "jpeg", "tls"}
+
+
+def test_onvif_discovery_and_tls_options():
+    # Unicast probe to a port nobody answers on: no devices, no error.
+    assert ct.discover_onvif(timeout=0.3, targets=["127.0.0.1:9"], bind="127.0.0.1") == []
+    with pytest.raises(ValueError):
+        ct.discover_onvif(timeout=0)
+    with pytest.raises(ValueError):
+        ct.discover_onvif(timeout=0.1, targets=["not a host:x:y"])
+    eng = ct.Engine({"device": "cpu", "outputs": {"a": {"tensor": {"width": 32, "height": 32}}}})
+    eng.add_stream("s", "rtsps://127.0.0.1:9/cam", ["a"], tls={"fingerprint": "AB" * 32})
+    eng.add_stream("o", "onvif://u:p@127.0.0.1:9/?profile=0", ["a"])
+    streams = {s["id"]: s for s in eng.config()["streams"]}
+    assert streams["s"]["tls"]["fingerprint"] == "AB" * 32
+    assert "tls" not in streams["o"]
+    with pytest.raises(ValueError):
+        eng.add_stream("bad", "rtsps://127.0.0.1:9/cam", ["a"], tls={"fingerprint": "zz"})
+    with pytest.raises(ValueError):
+        eng.add_stream("bad2", "rtsps://127.0.0.1:9/cam", ["a"], tls={"verfy": False})
+    eng.close()
 
 
 def test_config_and_errors():
@@ -57,12 +78,21 @@ def test_config_and_errors():
 
 
 def free_port_pair():
-    while True:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        if port % 2 == 0 and port < 60000:
-            return port
+    # Pick random even candidates and check that the port and the next one
+    # are free. bind(0) is no good here: Linux hands out odd ports, and
+    # Windows hands them out in sequence, so a busy box can sit above any
+    # fixed range for thousands of tries.
+    rng = random.Random()
+    for _ in range(1000):
+        p = rng.randrange(20000, 60000, 2)
+        try:
+            with socket.socket() as a, socket.socket() as b:
+                a.bind(("127.0.0.1", p))
+                b.bind(("127.0.0.1", p + 1))
+        except OSError:
+            continue
+        return p
+    raise RuntimeError("no free pair of ports")
 
 
 @pytest.mark.skipif(not (MEDIAMTX and FFMPEG), reason="mediamtx/ffmpeg not available")
@@ -105,6 +135,7 @@ def test_stream_to_numpy_and_dlpack(device):
             assert np.array_equal(dl, arr)
             x1, y1, x2, y2 = item.box_to_source([0, 35, 160, 125])
             assert abs(x2 - 640) < 1e-3 and abs(y2 - 360) < 1e-3
+            assert item.box_to_source(box=[0, 35, 160, 125]) == [x1, y1, x2, y2]  # as in the stub
             crops = eng.crop(item.frame, [(0, 0, 320, 180), [[100, 100], [140, 100], [120, 120], [105, 140], [135, 140]]],
                              normalize="symmetric", device="cpu")
             c = crops.numpy()

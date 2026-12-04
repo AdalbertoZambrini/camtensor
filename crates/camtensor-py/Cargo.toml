@@ -14,7 +14,8 @@ name = "_camtensor"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["abi3", "cuda", "ffmpeg", "jpeg"]
+default = ["abi3", "cuda", "ffmpeg", "jpeg", "tls"]
+tls = ["camtensor/tls"]
 ## One wheel for every CPython >= 3.9 (GIL builds). Free-threaded builds
 ## (3.14t, 3.15t) need version-specific wheels: build without this feature.
 abi3 = ["pyo3/abi3-py39"]
@@ -24,6 +25,7 @@ jpeg = ["camtensor/jpeg"]
 
 [dependencies]
 camtensor.workspace = true
+camtensor-client.workspace = true
 pyo3 = { version = "0.30", features = ["extension-module"] }
 serde.workspace = true
 serde_json.workspace = true

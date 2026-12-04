@@ -7,13 +7,17 @@ use std::time::Duration;
 use parking_lot::{Mutex, RwLock};
 
 use camtensor_core::{
-    Device, EngineConfig, Error, Frame, OutputConfig, Result, Roi, StreamConfig, TensorSpec,
+    Detection, Device, EngineConfig, Error, Frame, FrameMeta, MetadataMessage, OutputConfig,
+    RecordConfig, Result, Roi, StreamConfig, TensorSpec,
 };
 
 use crate::device::Backend;
+use crate::metadata::{MetadataHub, MetadataReceiver, PublishOptions};
+use crate::metadata_ws::MetadataServerOptions;
 use crate::output::{Output, OutputGroup, Signal};
+use crate::record::{ClipFile, ClipHandle, Recorder};
 use crate::stats::EngineStats;
-use crate::stream::{self, Loads, Placement, StreamHandle};
+use crate::stream::{self, Loads, Placement, StreamDefaults, StreamHandle};
 use crate::tensor::{Batch, Tensor};
 
 pub(crate) struct Inner {
@@ -25,6 +29,14 @@ pub(crate) struct Inner {
     outputs: RwLock<BTreeMap<String, Arc<OutputGroup>>>,
     streams: Mutex<HashMap<String, StreamHandle>>,
     discovery: Mutex<Option<crate::mediamtx::Discovery>>,
+    metadata: Arc<MetadataHub>,
+    /// Metadata servers and publishers (WebSocket, MQTT).
+    services: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Recording defaults and clips directory (`record:`; disabled
+    /// defaults when absent).
+    record: RecordConfig,
+    /// Trackers reporting statistics (dropped trackers disappear).
+    trackers: Mutex<BTreeMap<String, std::sync::Weak<crate::track::TrackerCounters>>>,
 }
 
 /// Camera streams in, tensors out.
@@ -62,6 +74,7 @@ impl Engine {
     /// discovery declared in `cfg`.
     pub fn new(cfg: EngineConfig) -> Result<Self> {
         cfg.validate()?;
+        crate::nvtx::init();
         let backends = resolve_backends(&cfg)?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -80,6 +93,15 @@ impl Engine {
                 outputs: RwLock::new(BTreeMap::new()),
                 streams: Mutex::new(HashMap::new()),
                 discovery: Mutex::new(None),
+                metadata: Arc::new(MetadataHub::new(
+                    cfg.metadata.as_ref().map_or(256, |m| m.queue),
+                )),
+                services: Mutex::new(Vec::new()),
+                record: cfg
+                    .record
+                    .clone()
+                    .unwrap_or(RecordConfig { enabled: false, ..Default::default() }),
+                trackers: Mutex::new(BTreeMap::new()),
             }),
         };
         for (name, out) in &cfg.outputs {
@@ -92,7 +114,109 @@ impl Engine {
             let d = crate::mediamtx::Discovery::start(engine.clone(), m.clone())?;
             *engine.inner.discovery.lock() = Some(d);
         }
+        if let Some(m) = &cfg.metadata {
+            if let Some(listen) = &m.listen {
+                let opts =
+                    MetadataServerOptions { token: m.resolve_token()?, insecure: m.insecure };
+                engine.serve_metadata(listen, opts)?;
+            }
+            if let Some(mq) = &m.mqtt {
+                engine.start_mqtt(mq.clone())?;
+            }
+        }
         Ok(engine)
+    }
+
+    #[cfg(feature = "mqtt")]
+    fn start_mqtt(&self, cfg: camtensor_core::MqttConfig) -> Result<()> {
+        let h = crate::mqtt::start(self.runtime(), &self.inner.metadata, cfg)?;
+        self.inner.services.lock().push(h);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "mqtt"))]
+    fn start_mqtt(&self, _cfg: camtensor_core::MqttConfig) -> Result<()> {
+        Err(Error::unavailable("metadata.mqtt needs camtensor built with the `mqtt` feature"))
+    }
+
+    /// Publishes the results of a model for the frame described by `meta`
+    /// (an item of a batch). Boxes `[x1, y1, x2, y2]` and keypoints are in
+    /// pixels of the output tensor; they are converted to normalised source
+    /// coordinates with the frame's transform, so they line up with the
+    /// camera image whatever the resize, letterbox or region of interest.
+    ///
+    /// Subscribers ([`Engine::subscribe_metadata`], WebSocket clients, MQTT)
+    /// receive a [`MetadataMessage`]. Never blocks: slow subscribers lose
+    /// the oldest messages.
+    ///
+    /// ```no_run
+    /// # let engine: camtensor::Engine = unimplemented!();
+    /// use camtensor::Detection;
+    /// for batch in engine.subscribe("detector")? {
+    ///     for item in batch.items().iter().filter(|i| i.valid) {
+    ///         let objects = vec![Detection::new([100.0, 80.0, 220.0, 400.0], 0.92, "person")];
+    ///         engine.publish(&item.meta, &objects)?;
+    ///     }
+    /// }
+    /// # Ok::<(), camtensor::Error>(())
+    /// ```
+    pub fn publish(&self, meta: &FrameMeta, objects: &[Detection]) -> Result<()> {
+        self.publish_with(meta, objects, &PublishOptions::default())
+    }
+
+    /// Like [`Engine::publish`] with explicit coordinates and `extra` data.
+    pub fn publish_with(
+        &self,
+        meta: &FrameMeta,
+        objects: &[Detection],
+        opts: &PublishOptions,
+    ) -> Result<()> {
+        let msg =
+            MetadataMessage::from_frame(meta, objects, opts.coords)?.with_extra(opts.extra.clone());
+        self.publish_message(msg)
+    }
+
+    /// Publishes a message built by the caller (already in normalised
+    /// coordinates).
+    pub fn publish_message(&self, message: MetadataMessage) -> Result<()> {
+        if message.v != camtensor_core::metadata::SCHEMA_VERSION {
+            return Err(Error::config(format!(
+                "publish: unsupported schema version {} (expected {})",
+                message.v,
+                camtensor_core::metadata::SCHEMA_VERSION
+            )));
+        }
+        let recorder =
+            self.inner.streams.lock().get(&message.stream).map(|h| h.shared.recorder.clone());
+        if let Some(r) = recorder {
+            r.on_metadata(&message);
+        }
+        self.inner.metadata.publish(message)
+    }
+
+    /// Receives published metadata messages (`streams`: only these stream
+    /// ids; `None`: all).
+    pub fn subscribe_metadata(&self, streams: Option<&[&str]>) -> MetadataReceiver {
+        let filter = streams.map(|s| s.iter().map(|x| x.to_string()).collect());
+        self.inner.metadata.subscribe(filter, self.runtime().clone())
+    }
+
+    /// Starts a WebSocket server streaming published metadata on `listen`
+    /// (e.g. `127.0.0.1:7072`, port 0 for any) and returns the bound
+    /// address. Endpoints: `/v1/metadata` (all streams, `?streams=a,b`) and
+    /// `/v1/streams/{id}/metadata`.
+    ///
+    /// A non-loopback address requires `opts.token` unless `opts.insecure`.
+    /// The server stops with [`Engine::shutdown`].
+    pub fn serve_metadata(
+        &self,
+        listen: &str,
+        opts: MetadataServerOptions,
+    ) -> Result<std::net::SocketAddr> {
+        let (addr, h) =
+            crate::metadata_ws::start(self.runtime(), self.inner.metadata.clone(), listen, opts)?;
+        self.inner.services.lock().push(h);
+        Ok(addr)
     }
 
     /// Parses a YAML/JSON configuration file and creates the engine.
@@ -127,6 +251,7 @@ impl Engine {
             return Err(Error::config(format!("output '{name}' already exists")));
         }
         let signal = Arc::new(Signal::default());
+        let profile = Arc::new(crate::profile::Stages::default());
         let mut shards = Vec::with_capacity(self.inner.backends.len());
         for b in &self.inner.backends {
             let device = b.output_device(cfg.device)?;
@@ -137,6 +262,7 @@ impl Engine {
                 b.alloc_fn(device),
                 b.zero_fn(device),
                 Some(signal.clone()),
+                profile.clone(),
             )?);
         }
         outputs.insert(name.to_string(), Arc::new(OutputGroup::new(cfg.clone(), shards, signal)));
@@ -168,6 +294,12 @@ impl Engine {
         Ok(self.output(name)?.shards[0].device)
     }
 
+    /// Devices of an output's tensors, one per shard (several with
+    /// multi-GPU).
+    pub fn output_devices(&self, name: &str) -> Result<Vec<Device>> {
+        Ok(self.output(name)?.shards.iter().map(|s| s.device).collect())
+    }
+
     /// Starts consuming a stream. Fails if the id exists or references an
     /// unknown output.
     pub fn add_stream(&self, cfg: StreamConfig) -> Result<()> {
@@ -189,13 +321,23 @@ impl Engine {
             None => self.inner.loads.least_loaded(),
         };
         let outputs = groups.iter().map(|g| g.shards[index].clone()).collect();
-        let default_decoder = self.inner.cfg.lock().decoder;
+        let defaults = {
+            let c = self.inner.cfg.lock();
+            StreamDefaults { decoder: c.decoder, decode_size: c.decode_size }
+        };
+        let rec = &self.inner.record;
+        let recorder = Arc::new(Recorder::new(
+            cfg.id.as_str().into(),
+            rec.for_stream(cfg.record.as_ref()),
+            rec,
+        ));
         let handle = stream::spawn(
             cfg.clone(),
-            default_decoder,
+            defaults,
             outputs,
             self.inner.backends[index].clone(),
             Placement { index, loads: self.inner.loads.clone() },
+            recorder,
             self.inner.rt.handle(),
         )?;
         streams.insert(cfg.id.clone(), handle);
@@ -242,6 +384,61 @@ impl Engine {
         Ok(())
     }
 
+    /// Records an event clip of `stream` without re-encoding: the
+    /// pre-event buffer from the last keyframe at or before `now - pre`, then
+    /// `post` seconds of live video (defaults: the stream's `record.pre` /
+    /// `record.post`). Returns at once; the MP4 file and its JSON sidecar
+    /// are written to the clips directory when the clip ends
+    /// ([`ClipHandle::wait`]).
+    ///
+    /// A trigger that arrives while a clip of the stream is recording
+    /// extends that clip (to `post` after the new trigger) and returns a
+    /// handle to it. Without a pre-event buffer (no `record:` for the
+    /// stream) the clip starts at the next keyframe.
+    ///
+    /// ```no_run
+    /// # let engine: camtensor::Engine = unimplemented!();
+    /// use std::time::Duration;
+    /// let clip = engine.record_clip("cam1", Some(Duration::from_secs(5)), None, "doorbell")?;
+    /// println!("recording {}", clip.path().display());
+    /// let info = clip.wait(Some(Duration::from_secs(60)))?;
+    /// println!("{} frames, {:.1} s", info.frames, info.duration_s);
+    /// # Ok::<(), camtensor::Error>(())
+    /// ```
+    pub fn record_clip(
+        &self,
+        stream: &str,
+        pre: Option<Duration>,
+        post: Option<Duration>,
+        reason: &str,
+    ) -> Result<ClipHandle> {
+        let recorder = {
+            let streams = self.inner.streams.lock();
+            let h =
+                streams.get(stream).ok_or_else(|| Error::NotFound(format!("stream '{stream}'")))?;
+            h.shared.recorder.clone()
+        };
+        recorder.trigger(pre, post, reason)
+    }
+
+    /// Directory where clips are written (`record.dir`, default `clips`).
+    pub fn clips_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(&self.inner.record.dir)
+    }
+
+    /// Finished clip files (`.mp4` and `.json` sidecars), newest first.
+    pub fn list_clips(&self) -> Result<Vec<ClipFile>> {
+        crate::record::list_clips(&self.clips_dir())
+    }
+
+    /// Path of a clip file given its name (as listed by
+    /// [`Engine::list_clips`]). Names with path separators, `..` or other
+    /// extensions are rejected, and the result never leaves the clips
+    /// directory.
+    pub fn clip_file(&self, name: &str) -> Result<std::path::PathBuf> {
+        crate::record::clip_file_path(&self.clips_dir(), name)
+    }
+
     /// Waits for the next batch of `output` (`None` = wait forever), from
     /// any device. The batch tensor's device tells which one.
     ///
@@ -284,6 +481,9 @@ impl Engine {
     /// `keep_frame: true`) as a tensor `[rois.len(), ...]` formatted by
     /// `spec`, e.g. 112x112 crops aligned from five keypoints for a second-stage model.
     ///
+    /// Regions are in original source pixels, also when the frame was
+    /// scaled while decoding ([`Frame::scaled_from`]).
+    ///
     /// The tensor is produced on `device` (default: the engine device).
     pub fn crop(
         &self,
@@ -305,9 +505,21 @@ impl Engine {
         };
         let backend = self.backend_for(home);
         let device = backend.output_device(device)?;
+        let source_from_frame = frame.scaled_from.map(|_| frame.source_from_frame());
         let plans = rois
             .iter()
-            .map(|r| camtensor_preprocess::plan_roi(r, spec).map(|p| p.sampling))
+            .map(|r| {
+                let p = camtensor_preprocess::plan_roi(r, spec)?;
+                match source_from_frame {
+                    None => Ok(p.sampling),
+                    // Decode-time scaling: frame pixels -> source -> crop.
+                    Some(m) => {
+                        camtensor_preprocess::Plan::from_dst_from_src(p.dst_from_src.compose(&m))
+                            .map(|p| p.sampling)
+                            .ok_or_else(|| Error::config(format!("crop: degenerate region {r:?}")))
+                    }
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut ctx = backend.worker()?;
         let src = ctx.frame_for(frame, device)?;
@@ -316,12 +528,20 @@ impl Engine {
 
     /// Encodes a kept frame (or a region of it) as a JPEG image.
     ///
+    /// `opts.region` is in original source pixels. Without an explicit
+    /// output size the image has the region's size in decoded pixels, so a
+    /// frame scaled while decoding is not up-sampled back.
+    ///
     /// The frame is converted to RGB by the same fused kernel (on the GPU
     /// when the frame lives there), copied to the host once and encoded with
     /// a SIMD JPEG encoder. Typical cost for a 1080p frame: a few
     /// milliseconds; nothing is decoded again.
     pub fn snapshot(&self, frame: &Frame, opts: &SnapshotOptions) -> Result<Vec<u8>> {
-        let (fw, fh) = (frame.desc.width as f32, frame.desc.height as f32);
+        let (sw, sh) = frame.source_size();
+        let (fw, fh) = (sw as f32, sh as f32);
+        // Decoded pixels per source pixel (1 unless scaled while decoding).
+        let (kx, ky) =
+            (frame.desc.width as f32 / fw.max(1.0), frame.desc.height as f32 / fh.max(1.0));
         let (x, y, w, h) = match opts.region {
             Some([x, y, w, h]) => {
                 let x0 = x.clamp(0.0, fw);
@@ -339,7 +559,7 @@ impl Engine {
             (Some(ow), Some(oh)) => (ow, oh),
             (Some(ow), None) => (ow, ((h * ow as f32 / w).round() as u32).max(1)),
             (None, Some(oh)) => (((w * oh as f32 / h).round() as u32).max(1), oh),
-            (None, None) => (w.round() as u32, h.round() as u32),
+            (None, None) => (((w * kx).round() as u32).max(1), ((h * ky).round() as u32).max(1)),
         };
         if ow > 16384 || oh > 16384 || ow > 65535 || oh > 65535 {
             return Err(Error::config("snapshot: output too large"));
@@ -361,6 +581,72 @@ impl Engine {
             .encode(bytes, ow as u16, oh as u16, jpeg_encoder::ColorType::Rgb)
             .map_err(|e| Error::decode(format!("jpeg encode: {e}")))?;
         Ok(out)
+    }
+
+    /// Image statistics of every image of `tensor` (made with `spec`, e.g.
+    /// by [`Engine::crop`]) over `window` (fractions `[x0, y0, x1, y1]` of
+    /// the image): variance of the Laplacian of the luma (sharpness), mean
+    /// and standard deviation of the luma, in pixel units (0..255, the
+    /// normalisation is undone). One kernel launch on the GPU for device
+    /// tensors; the CPU computes the same for host tensors.
+    pub fn image_stats(
+        &self,
+        tensor: &Tensor,
+        spec: &TensorSpec,
+        window: [f32; 4],
+    ) -> Result<Vec<crate::ImageStats>> {
+        let n = tensor.shape()[0];
+        if tensor.shape() != spec.batch_shape(n) || tensor.dtype() != spec.dtype {
+            return Err(Error::config(format!(
+                "image_stats: tensor {:?} {:?} does not match the spec {:?} {:?}",
+                tensor.shape(),
+                tensor.dtype(),
+                spec.batch_shape(n),
+                spec.dtype
+            )));
+        }
+        let layout = crate::image_stats::StatsLayout::new(spec, window);
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(bytes) = tensor.as_bytes() {
+            return crate::image_stats::image_stats_host(bytes, n, &layout);
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let mut ctx = self.backend_for(tensor.device()).worker()?;
+            let raw = ctx.image_stats(tensor.data_ptr(), n, &layout.to_cuda())?;
+            Ok(raw
+                .as_chunks::<{ camtensor_cuda::STATS_PER_IMAGE }>()
+                .0
+                .iter()
+                .map(|c| crate::ImageStats { laplacian_var: c[0], mean: c[1], std: c[2] })
+                .collect())
+        }
+        #[cfg(not(feature = "cuda"))]
+        Err(Error::unavailable("device tensors require the `cuda` feature"))
+    }
+
+    /// Reports the statistics of a tracker (see [`crate::track`]) under
+    /// `name` in [`Engine::stats`] and the Prometheus metrics, until the
+    /// tracker is dropped.
+    pub fn register_tracker(&self, name: &str, counters: &Arc<crate::track::TrackerCounters>) {
+        self.inner.trackers.lock().insert(name.to_string(), Arc::downgrade(counters));
+    }
+
+    /// Publishes the confirmed tracks of a tracker update for the frame
+    /// `meta` (boxes in source pixels, with track ids). `dets` (the
+    /// detections given to the tracker) adds their keypoints.
+    pub fn publish_tracks(
+        &self,
+        meta: &FrameMeta,
+        update: &crate::track::TrackUpdate,
+        dets: Option<&[crate::track::TrackDetection]>,
+    ) -> Result<()> {
+        let objects = update.to_detections(dets);
+        let opts =
+            PublishOptions { coords: camtensor_core::Coords::Source, ..PublishOptions::default() };
+        self.publish_with(meta, &objects, &opts)
     }
 
     /// Copies a tensor (host or device) into a host buffer of exactly
@@ -399,6 +685,12 @@ impl Engine {
             devices: self.devices().iter().map(ToString::to_string).collect(),
             streams,
             outputs,
+            metadata: self.inner.metadata.stats(),
+            trackers: {
+                let mut t = self.inner.trackers.lock();
+                t.retain(|_, w| w.strong_count() > 0);
+                t.iter().filter_map(|(k, w)| Some((k.clone(), w.upgrade()?.snapshot()))).collect()
+            },
         }
     }
 
@@ -412,6 +704,10 @@ impl Engine {
         if let Some(d) = self.inner.discovery.lock().take() {
             d.stop();
         }
+        for h in self.inner.services.lock().drain(..) {
+            h.abort();
+        }
+        self.inner.metadata.close();
         // Close outputs first: writers blocked on a full output (`block`
         // backpressure) wake up, so stopping the streams cannot deadlock.
         for o in self.inner.outputs.read().values() {
@@ -429,6 +725,10 @@ impl Engine {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        for h in self.services.get_mut().drain(..) {
+            h.abort();
+        }
+        self.metadata.close();
         for o in self.outputs.get_mut().values() {
             o.close();
         }

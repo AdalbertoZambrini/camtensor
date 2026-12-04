@@ -15,15 +15,20 @@ name = "camtensor"
 path = "src/main.rs"
 
 [features]
-default = ["cuda", "ffmpeg", "jpeg"]
+default = ["cuda", "ffmpeg", "jpeg", "tls"]
 cuda = ["camtensor/cuda"]
 ffmpeg = ["camtensor/ffmpeg"]
 jpeg = ["camtensor/jpeg"]
+## RTSPS sources and HTTPS / mTLS for `serve` (rustls, ring).
+tls = ["camtensor/tls", "camtensor-service/tls"]
+## Publish metadata to MQTT (`metadata.mqtt` in the config).
+mqtt = ["camtensor/mqtt"]
 
 [dependencies]
 camtensor.workspace = true
-camtensor-service.workspace = true
+camtensor-service = { workspace = true, default-features = false }
 camtensor-client.workspace = true
+camtensor-cuda.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true

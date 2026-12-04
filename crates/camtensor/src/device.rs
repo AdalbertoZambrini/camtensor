@@ -198,6 +198,20 @@ impl WorkerCtx {
         Err(Error::unavailable("device tensor without a CUDA context"))
     }
 
+    /// Statistics of `n` device images at `src` (4 floats per image).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn image_stats(
+        &mut self,
+        src: u64,
+        n: usize,
+        input: &camtensor_cuda::StatsInput,
+    ) -> Result<Vec<f32>> {
+        match &mut self.gpu {
+            Some(g) => g.image_stats(src, n, input),
+            None => Err(Error::unavailable("device tensor without a CUDA context")),
+        }
+    }
+
     /// Extracts crops of `frame` into a new tensor `[rois.len(), ...]`.
     pub(crate) fn crop(
         &mut self,

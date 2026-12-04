@@ -131,7 +131,7 @@ impl Normalize {
             "none" | "raw" => Self::NONE,
             "unit" | "0-1" | "yolo" => Self::UNIT,
             "imagenet" => Self::IMAGENET,
-            "symmetric" | "arcface" | "-1-1" => Self::SYMMETRIC,
+            "symmetric" | "-1-1" => Self::SYMMETRIC,
             _ => return None,
         })
     }

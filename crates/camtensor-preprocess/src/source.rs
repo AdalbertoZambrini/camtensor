@@ -57,8 +57,16 @@ impl<'a> Chan<'a> {
         &self.data[s..s + self.row_len()]
     }
 
+    /// The bytes from offset `off` of row `y < h` to the end of the plane
+    /// buffer (SIMD kernels read whole 32-bit words past the last tap).
+    #[inline]
+    pub fn row_from(&self, y: usize, off: usize) -> &'a [u8] {
+        &self.data[y * self.pitch + off..]
+    }
+
     /// Computes per-pixel taps for source index coordinates `(sx[i], sy[i])`
     /// (general path). Vectorisable: no branches, 32-bit arithmetic.
+    #[inline(always)]
     pub fn taps(&self, bilinear: bool, sx: &[f32], sy: &[f32], t: &mut Taps2) {
         let n = sx.len();
         let (wm, hm) = (self.w as i32 - 1, self.h as i32 - 1);
@@ -99,10 +107,34 @@ impl<'a> Chan<'a> {
     }
 
     /// `out[k][i]` = component `k` sampled with taps `t[i]` (as computed by
-    /// [`Chan::taps`] for this channel's geometry).
+    /// [`Chan::taps`] for this channel's geometry). `AVX2` selects the
+    /// explicit kernels (only true when [`crate::simd::avx2_enabled`]).
     #[inline(always)]
-    pub fn gather<const N: usize>(&self, bilinear: bool, t: &Taps2, out: [&mut [f32]; N]) {
+    pub fn gather<const N: usize, const AVX2: bool>(
+        &self,
+        bilinear: bool,
+        t: &Taps2,
+        out: [&mut [f32]; N],
+    ) {
         let n = t.n;
+        #[cfg(target_arch = "x86_64")]
+        if AVX2 && crate::simd::avx2::usable(t.max, self.data.len()) {
+            let (o, dx, dy, fx, fy) = (&t.o[..n], &t.dx[..n], &t.dy[..n], &t.fx[..n], &t.fy[..n]);
+            // SAFETY: `AVX2` is only set after runtime detection. `t.max` is
+            // the maximum of `o + dx + dy` over these taps and `dx` is 0 or
+            // `step` (see `taps`); `t.max + N <= data.len()` by the `Chan`
+            // invariant (the kernel asserts it and clamps reads to the end).
+            unsafe {
+                if bilinear {
+                    crate::simd::avx2::gather2d::<N>(
+                        self.data, self.step, o, dx, dy, fx, fy, t.max, out,
+                    );
+                } else {
+                    crate::simd::avx2::sep_nearest::<N>(self.data, o, t.max, out);
+                }
+            }
+            return;
+        }
         // Establishes the bound for the unchecked loads below: every offset
         // read is `<= t.max + N - 1 < data.len()`.
         assert!(N <= self.comps && t.max + N <= self.data.len());

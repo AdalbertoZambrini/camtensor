@@ -11,12 +11,16 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use camtensor::{
-    Backpressure, BatchConfig, DType, Device, Engine as RsEngine, EngineConfig, Error, Frame,
-    GatingConfig, GatingMode, OutputConfig, PlaybackConfig, Region, Roi, SnapshotOptions,
-    StreamConfig, Tensor as RsTensor, TensorSpec,
+    Backpressure, BatchConfig, DType, DecodeSize, Device, Engine as RsEngine, EngineConfig, Error,
+    Frame, FrameMeta, GatingConfig, GatingMode, MetadataServerOptions, OutputConfig,
+    PlaybackConfig, PublishOptions, Region, Roi, SnapshotOptions, StreamConfig, StreamRecordConfig,
+    Tensor as RsTensor, TensorSpec, TlsConfig,
 };
 
+mod client;
 mod dlpack;
+mod publish;
+mod track;
 
 fn to_py(e: Error) -> PyErr {
     match e {
@@ -25,6 +29,33 @@ fn to_py(e: Error) -> PyErr {
         Error::Config(m) => PyValueError::new_err(m),
         other => PyRuntimeError::new_err(other.to_string()),
     }
+}
+
+/// A `timeout` argument in seconds: `None`, infinity and values too large
+/// for a deadline wait forever (`None`), negative values do not wait, NaN
+/// is an error.
+fn timeout_arg(timeout: Option<f64>) -> PyResult<Option<Duration>> {
+    match timeout {
+        None => Ok(None),
+        Some(s) if s.is_nan() => Err(PyValueError::new_err("timeout must be a number, not NaN")),
+        Some(s) => Ok(Duration::try_from_secs_f64(s.max(0.0))
+            .ok()
+            .filter(|d| std::time::Instant::now().checked_add(*d).is_some())),
+    }
+}
+
+/// The deadline of a `timeout` argument (see [`timeout_arg`]).
+fn deadline_arg(timeout: Option<f64>) -> PyResult<Option<std::time::Instant>> {
+    Ok(timeout_arg(timeout)?.and_then(|d| std::time::Instant::now().checked_add(d)))
+}
+
+/// A duration argument in seconds: negative values are zero, infinity and
+/// huge values saturate, NaN is an error.
+fn seconds_arg(seconds: f64, what: &str) -> PyResult<Duration> {
+    if seconds.is_nan() {
+        return Err(PyValueError::new_err(format!("{what} must be a number, not NaN")));
+    }
+    Ok(Duration::try_from_secs_f64(seconds.max(0.0)).unwrap_or(Duration::MAX))
 }
 
 fn from_py_json<T: serde::de::DeserializeOwned>(obj: &Bound<'_, PyAny>, what: &str) -> PyResult<T> {
@@ -157,15 +188,21 @@ impl PyEngine {
         self.inner.add_output(name, cfg).map_err(to_py)
     }
 
-    /// Start consuming an RTSP stream.
-    /// Start consuming a camera (`rtsp://...`) or a video file (`file:path`).
+    /// Start consuming a camera (`rtsp://`, `rtsps://`,
+    /// `onvif://user:pass@host/?profile=<token|index>`), a video file
+    /// (`file:path`) or a capture device (`device:name`).
     ///
     /// `region=(x, y, w, h)` in normalised coordinates (0..1) restricts the
     /// outputs to that part of the frame. For files, `realtime` paces at the
-    /// file's frame rate and `loop` restarts at the end.
+    /// file's frame rate and `loop` restarts at the end. `decode_size`
+    /// (`"full"`, `"auto"`, `"960x540"` or `{"max_width": 960}`) lets NVDEC
+    /// decode at a smaller size; coordinates stay in camera pixels. `tls` (for
+    /// `rtsps://`) is a dict `{"verify": bool, "ca": path, "fingerprint":
+    /// sha256}`.
     #[pyo3(signature = (
         id, url, outputs, *, gating=None, transport="tcp", decoder=None, username=None,
-        password=None, region=None, realtime=true, r#loop=true, device=None
+        password=None, region=None, realtime=true, r#loop=true, device=None, decode_size=None,
+        tls=None, record=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn add_stream(
@@ -183,7 +220,28 @@ impl PyEngine {
         realtime: bool,
         r#loop: bool,
         device: Option<&str>,
+        decode_size: Option<&Bound<'_, PyAny>>,
+        tls: Option<&Bound<'_, PyAny>>,
+        record: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        let record: Option<StreamRecordConfig> = match record {
+            None => None,
+            Some(r) => match r.extract::<bool>() {
+                Ok(on) => Some(StreamRecordConfig { enabled: Some(on), ..Default::default() }),
+                Err(_) => Some(from_py_json(r, "record")?),
+            },
+        };
+        let decode_size: Option<DecodeSize> = match decode_size {
+            None => None,
+            Some(d) => match d.extract::<String>() {
+                Ok(s) => Some(s.parse().map_err(to_py)?),
+                Err(_) => Some(from_py_json(d, "decode_size")?),
+            },
+        };
+        let tls: TlsConfig = match tls {
+            None => TlsConfig::default(),
+            Some(t) => from_py_json(t, "tls")?,
+        };
         let gating = match gating {
             None => GatingConfig::default(),
             Some(g) if g.extract::<String>().is_ok() => GatingConfig {
@@ -198,15 +256,59 @@ impl PyEngine {
             username,
             password,
             transport: parse_enum(transport, "transport")?,
+            tls,
             outputs,
             gating,
             decoder: decoder.map(|d| parse_enum(d, "decoder")).transpose()?,
             region: region.map(|(x, y, w, h)| Region { x, y, w, h }),
             playback: PlaybackConfig { realtime, looped: r#loop },
             device: device.map(|d| d.parse::<Device>()).transpose().map_err(to_py)?,
+            decode_size,
+            record,
             ..Default::default()
         };
         py.detach(|| self.inner.add_stream(cfg)).map_err(to_py)
+    }
+
+    /// Record an event clip of `stream` without re-encoding: the pre-event
+    /// buffer from the last keyframe at or before `now - pre`, then `post`
+    /// seconds of live video (defaults: the stream's `record` settings).
+    /// Returns a `Clip` at once; the MP4 and its JSON sidecar are written
+    /// when the clip ends (`clip.wait()`). A trigger while a clip of the
+    /// stream is recording extends it and returns the same clip.
+    #[pyo3(signature = (stream, pre=None, post=None, reason="api"))]
+    fn record_clip(
+        &self,
+        py: Python<'_>,
+        stream: &str,
+        pre: Option<f64>,
+        post: Option<f64>,
+        reason: &str,
+    ) -> PyResult<PyClip> {
+        let secs = |v: Option<f64>, what: &str| -> PyResult<Option<Duration>> {
+            v.map(|s| {
+                Duration::try_from_secs_f64(s)
+                    .map_err(|_| PyValueError::new_err(format!("{what} must be >= 0 seconds")))
+            })
+            .transpose()
+        };
+        let (pre, post) = (secs(pre, "pre")?, secs(post, "post")?);
+        let clip =
+            py.detach(|| self.inner.record_clip(stream, pre, post, reason)).map_err(to_py)?;
+        Ok(PyClip { inner: clip })
+    }
+
+    /// Finished clip files in the clips directory (newest first): dicts
+    /// with `name`, `bytes`, `modified_ns`.
+    fn list_clips<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let list = py.detach(|| self.inner.list_clips()).map_err(to_py)?;
+        json_to_py(py, &list)
+    }
+
+    /// Directory where clips are written.
+    #[getter]
+    fn clips_dir(&self) -> String {
+        self.inner.clips_dir().display().to_string()
     }
 
     /// Stop and remove a stream.
@@ -216,7 +318,7 @@ impl PyEngine {
 
     /// Bypass gating (decode everything) on a stream for `seconds`.
     fn force_active(&self, id: &str, seconds: f64) -> PyResult<()> {
-        self.inner.force_active(id, Duration::from_secs_f64(seconds.max(0.0))).map_err(to_py)
+        self.inner.force_active(id, seconds_arg(seconds, "seconds")?).map_err(to_py)
     }
 
     /// Wait for the next batch of `output`. Raises `TimeoutError` after
@@ -230,8 +332,7 @@ impl PyEngine {
         device: Option<&str>,
     ) -> PyResult<PyBatch> {
         let device = device.map(|d| d.parse::<Device>()).transpose().map_err(to_py)?;
-        let deadline =
-            timeout.map(|s| std::time::Instant::now() + Duration::from_secs_f64(s.max(0.0)));
+        let deadline = deadline_arg(timeout)?;
         loop {
             // Wake up periodically so Ctrl+C (KeyboardInterrupt) works.
             let mut wait = Duration::from_millis(200);
@@ -325,6 +426,114 @@ impl PyEngine {
         Ok(pyo3::types::PyBytes::new(py, &jpeg))
     }
 
+    /// Publish the results of a model for the frame `meta` (an `Item` of a
+    /// batch, or its metadata as a dict).
+    ///
+    /// `objects` may be a list of dicts (`{"box": [x1, y1, x2, y2],
+    /// "score", "class", "class_id", "track_id", "keypoints", "attributes"}`),
+    /// an array `[N, 4..7]` (`x1, y1, x2, y2[, score[, class_id[,
+    /// track_id]]]`, e.g. a NumPy or torch tensor), a
+    /// `supervision.Detections`, an Ultralytics `Results` / `Boxes`
+    /// (not `boxes.data`, whose tracked rows are `x1 y1 x2 y2 id conf cls`),
+    /// or a `TrackResult` of `Tracker.update` (its confirmed tracks with
+    /// their ids; `labels` may then map class ids to names). Per-object
+    /// arrays (`boxes`, `scores`,
+    /// `class_ids`, `labels`, `track_ids`, `keypoints` `[N, K, 2|3]`,
+    /// `attributes`) can be given instead or in addition.
+    ///
+    /// Coordinates are tensor pixels by default (`coords="source"` for
+    /// source pixels, `"normalized"` for 0..1); boxes are `xyxy` unless
+    /// `box_format` is `"xywh"` or `"cxcywh"`. They are converted to
+    /// normalised source coordinates and sent to every metadata subscriber
+    /// (WebSocket, MQTT, `subscribe_metadata`). Never blocks.
+    #[pyo3(signature = (
+        meta, objects=None, *, boxes=None, scores=None, class_ids=None, labels=None,
+        track_ids=None, keypoints=None, attributes=None, coords="tensor", box_format="xyxy",
+        extra=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn publish(
+        &self,
+        meta: &Bound<'_, PyAny>,
+        objects: Option<&Bound<'_, PyAny>>,
+        boxes: Option<&Bound<'_, PyAny>>,
+        scores: Option<&Bound<'_, PyAny>>,
+        class_ids: Option<&Bound<'_, PyAny>>,
+        labels: Option<&Bound<'_, PyAny>>,
+        track_ids: Option<&Bound<'_, PyAny>>,
+        keypoints: Option<&Bound<'_, PyAny>>,
+        attributes: Option<&Bound<'_, PyAny>>,
+        coords: &str,
+        box_format: &str,
+        extra: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let meta: FrameMeta = match meta.cast::<PyItem>() {
+            Ok(item) => item.get().inner.meta.clone(),
+            Err(_) if meta.is_instance_of::<PyDict>() => publish::from_json(meta, "meta")?,
+            Err(_) => return Err(PyValueError::new_err("meta must be an Item or a dict")),
+        };
+        // Tracker results: confirmed tracks with ids, in source pixels.
+        if let Some(r) = objects.and_then(|o| o.cast::<track::PyTrackResult>().ok()) {
+            let r = r.get();
+            let mut objects = r.update.to_detections(Some(&r.dets));
+            if let Some(l) = labels.filter(|l| !l.is_none()) {
+                // One label per class id ({id: name} or a list indexed by id).
+                for d in &mut objects {
+                    if let Some(c) = d.class_id {
+                        let name = l.get_item(c).ok().filter(|n| !n.is_none());
+                        d.label = name.map(|n| n.str().map(|s| s.to_string())).transpose()?;
+                    }
+                }
+            }
+            let opts = PublishOptions {
+                coords: camtensor::Coords::Source,
+                extra: match extra {
+                    Some(e) if !e.is_none() => publish::from_json(e, "extra")?,
+                    _ => serde_json::Value::Null,
+                },
+            };
+            return self.inner.publish_with(&meta, &objects, &opts).map_err(to_py);
+        }
+        let arrays =
+            publish::Arrays { boxes, scores, class_ids, labels, track_ids, keypoints, attributes };
+        let objects = publish::detections(objects, &arrays, box_format)?;
+        let opts = PublishOptions {
+            coords: parse_enum(coords, "coords")?,
+            extra: match extra {
+                Some(e) if !e.is_none() => publish::from_json(e, "extra")?,
+                _ => serde_json::Value::Null,
+            },
+        };
+        self.inner.publish_with(&meta, &objects, &opts).map_err(to_py)
+    }
+
+    /// Start a WebSocket server streaming published metadata (endpoints
+    /// `/v1/metadata` and `/v1/streams/{id}/metadata`); returns the bound
+    /// address (`listen` may use port 0). A non-loopback address needs a
+    /// `token` unless `insecure=True`.
+    #[pyo3(signature = (listen="127.0.0.1:7072", *, token=None, insecure=false))]
+    fn serve_metadata(
+        &self,
+        py: Python<'_>,
+        listen: &str,
+        token: Option<String>,
+        insecure: bool,
+    ) -> PyResult<String> {
+        let opts = MetadataServerOptions { token, insecure };
+        let addr = py.detach(|| self.inner.serve_metadata(listen, opts)).map_err(to_py)?;
+        Ok(addr.to_string())
+    }
+
+    /// Receive published metadata in this process (e.g. to forward it
+    /// elsewhere); `streams` limits it to some stream ids.
+    #[pyo3(signature = (streams=None))]
+    fn subscribe_metadata(&self, streams: Option<Vec<String>>) -> PyMetadataSubscription {
+        let refs: Option<Vec<&str>> =
+            streams.as_ref().map(|v| v.iter().map(String::as_str).collect());
+        let rx = self.inner.subscribe_metadata(refs.as_deref());
+        PyMetadataSubscription { rx: std::sync::Mutex::new(rx) }
+    }
+
     /// Runtime statistics as a dict.
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         json_to_py(py, &self.inner.stats())
@@ -361,6 +570,129 @@ impl PyEngine {
             self.inner.outputs(),
             self.inner.streams()
         )
+    }
+}
+
+/// An event clip being recorded (from `Engine.record_clip`).
+#[pyclass(module = "camtensor._camtensor", name = "Clip", frozen)]
+struct PyClip {
+    inner: camtensor::ClipHandle,
+}
+
+#[pymethods]
+impl PyClip {
+    /// Clip name (file stem).
+    #[getter]
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    /// Stream id.
+    #[getter]
+    fn stream(&self) -> &str {
+        self.inner.stream()
+    }
+
+    /// Path of the (first) MP4 file; it exists once the clip is done.
+    #[getter]
+    fn path(&self) -> String {
+        self.inner.path().display().to_string()
+    }
+
+    /// Path of the JSON sidecar.
+    #[getter]
+    fn sidecar_path(&self) -> String {
+        self.inner.sidecar_path().display().to_string()
+    }
+
+    /// MP4 files written so far (several after a reconnect or a resolution
+    /// change).
+    #[getter]
+    fn files(&self) -> Vec<String> {
+        self.inner.files().iter().map(|p| p.display().to_string()).collect()
+    }
+
+    /// `True` once every file is written.
+    #[getter]
+    fn done(&self) -> bool {
+        self.inner.is_done()
+    }
+
+    /// Wait until the clip is written (`timeout` in seconds, `None` waits
+    /// forever, releasing the GIL); returns its summary as a dict.
+    #[pyo3(signature = (timeout=None))]
+    fn wait<'py>(&self, py: Python<'py>, timeout: Option<f64>) -> PyResult<Bound<'py, PyAny>> {
+        let t = timeout_arg(timeout)?;
+        let info = py.detach(|| self.inner.wait(t)).map_err(to_py)?;
+        json_to_py(py, &info)
+    }
+
+    /// The summary once the clip is done, else `None`.
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.inner.info().map(|i| json_to_py(py, &i)).transpose()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Clip(name={:?}, stream={:?}, done={})",
+            self.inner.name(),
+            self.inner.stream(),
+            self.inner.is_done()
+        )
+    }
+}
+
+/// Published metadata messages (dicts), from `Engine.subscribe_metadata`.
+#[pyclass(module = "camtensor._camtensor", name = "MetadataSubscription", frozen)]
+struct PyMetadataSubscription {
+    rx: std::sync::Mutex<camtensor::MetadataReceiver>,
+}
+
+#[pymethods]
+impl PyMetadataSubscription {
+    /// Wait for the next message (a dict). Raises `TimeoutError` after
+    /// `timeout` seconds; `RuntimeError` once the engine is closed.
+    #[pyo3(signature = (timeout=None))]
+    fn recv<'py>(&self, py: Python<'py>, timeout: Option<f64>) -> PyResult<Bound<'py, PyAny>> {
+        let deadline = deadline_arg(timeout)?;
+        loop {
+            let mut wait = Duration::from_millis(200);
+            if let Some(d) = deadline {
+                wait = wait.min(d.saturating_duration_since(std::time::Instant::now()));
+            }
+            let got = py.detach(|| {
+                let mut rx = self.rx.lock().unwrap_or_else(|p| p.into_inner());
+                rx.recv_timeout(Some(wait))
+            });
+            match got {
+                Ok(p) => return py.import("json")?.call_method1("loads", (&*p.json,)),
+                Err(Error::Timeout) => {
+                    py.check_signals()?;
+                    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        return Err(PyTimeoutError::new_err("no metadata within timeout"));
+                    }
+                }
+                Err(e) => return Err(to_py(e)),
+            }
+        }
+    }
+
+    /// Messages skipped because this subscription fell behind.
+    #[getter]
+    fn lost(&self) -> u64 {
+        self.rx.lock().unwrap_or_else(|p| p.into_inner()).lost()
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match self.recv(py, None) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.is_instance_of::<PyRuntimeError>(py) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -533,6 +865,16 @@ impl PyItem {
     fn capture_time_ns(&self) -> Option<u64> {
         self.inner.meta.capture_time_ns
     }
+    /// RTP timestamp of the frame (RTSP sources), as sent by the server.
+    #[getter]
+    fn rtp_timestamp(&self) -> Option<u32> {
+        self.inner.meta.rtp_timestamp
+    }
+    /// The full metadata as a dict (what `Engine.publish` accepts as `meta`).
+    #[getter]
+    fn meta<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        json_to_py(py, &self.inner.meta)
+    }
     #[getter]
     fn recv_time_ns(&self) -> u64 {
         self.inner.meta.recv_time_ns
@@ -559,8 +901,10 @@ impl PyItem {
         self.inner.meta.to_source(x, y)
     }
     /// Map a box `(x1, y1, x2, y2)` from tensor pixels to source pixels.
-    fn box_to_source(&self, b: [f32; 4]) -> [f32; 4] {
-        self.inner.meta.box_to_source(b)
+    /// The parameter is named `box` in Python (as in the stub), so
+    /// `item.box_to_source(box=...)` works too.
+    fn box_to_source(&self, r#box: [f32; 4]) -> [f32; 4] {
+        self.inner.meta.box_to_source(r#box)
     }
     /// Map many boxes (list of `(x1, y1, x2, y2)`).
     fn boxes_to_source(&self, boxes: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
@@ -596,6 +940,18 @@ impl PyFrame {
     #[getter]
     fn height(&self) -> u32 {
         self.inner.desc.height
+    }
+    /// Width of the camera picture in source pixels (the coordinate system
+    /// of `Engine.crop` regions). Differs from `width` when the stream was
+    /// scaled while decoding (`decode_size`).
+    #[getter]
+    fn source_width(&self) -> u32 {
+        self.inner.source_size().0
+    }
+    /// Height of the camera picture in source pixels.
+    #[getter]
+    fn source_height(&self) -> u32 {
+        self.inner.source_size().1
     }
     #[getter]
     fn format(&self) -> String {
@@ -824,6 +1180,58 @@ fn list_devices(backend: Option<&str>) -> PyResult<Vec<(String, String)>> {
     camtensor::list_capture_devices(backend).map_err(to_py)
 }
 
+/// Find ONVIF cameras with one WS-Discovery probe and wait `timeout`
+/// seconds for answers. With `user`/`password`, every device is also
+/// queried for its information, profiles and RTSP URIs. `targets` (list of
+/// `"host"` or `"host:port"`) sends the probe to those addresses instead of
+/// the multicast group. `allow_basic_over_http` lets devices that only
+/// accept HTTP Basic receive the password in clear text. Returns a list of
+/// dicts.
+#[pyfunction]
+#[pyo3(signature = (timeout=3.0, user=None, password=None, targets=None, bind=None, allow_basic_over_http=false))]
+fn discover_onvif<'py>(
+    py: Python<'py>,
+    timeout: f64,
+    user: Option<String>,
+    password: Option<String>,
+    targets: Option<Vec<String>>,
+    bind: Option<&str>,
+    allow_basic_over_http: bool,
+) -> PyResult<Bound<'py, PyAny>> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+    if !timeout.is_finite() || timeout <= 0.0 || timeout > 600.0 {
+        return Err(PyValueError::new_err("timeout must be in (0, 600] seconds"));
+    }
+    let mut addrs = Vec::new();
+    for t in targets.unwrap_or_default() {
+        let addr = if let Ok(sa) = t.parse::<SocketAddr>() {
+            Some(sa)
+        } else if let Ok(ip) = t.trim_matches(['[', ']']).parse::<IpAddr>() {
+            Some(SocketAddr::new(ip, 3702))
+        } else if t.contains(':') {
+            t.to_socket_addrs().ok().and_then(|mut a| a.next())
+        } else {
+            (t.as_str(), 3702).to_socket_addrs().ok().and_then(|mut a| a.next())
+        };
+        addrs.push(addr.ok_or_else(|| PyValueError::new_err(format!("invalid target {t:?}")))?);
+    }
+    let bind = bind
+        .map(|b| {
+            b.parse::<IpAddr>().map_err(|_| PyValueError::new_err(format!("invalid bind {b:?}")))
+        })
+        .transpose()?;
+    let opts = camtensor::onvif::DiscoverOptions {
+        timeout: Duration::from_secs_f64(timeout),
+        username: user,
+        password,
+        bind,
+        targets: addrs,
+        allow_basic_over_http,
+    };
+    let devices = py.detach(|| camtensor::discover_onvif(&opts)).map_err(to_py)?;
+    json_to_py(py, &devices)
+}
+
 /// Which optional backends are available on this machine.
 #[pyfunction]
 fn capabilities<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -841,12 +1249,20 @@ fn _camtensor(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEngine>()?;
     m.add_class::<PyBatch>()?;
     m.add_class::<PyBatchIter>()?;
+    m.add_class::<PyMetadataSubscription>()?;
+    m.add_class::<PyClip>()?;
     m.add_class::<PyItem>()?;
     m.add_class::<PyFrame>()?;
     m.add_class::<PyTensor>()?;
+    m.add_class::<client::PyServiceClient>()?;
+    m.add_class::<client::PyRemoteBatch>()?;
+    m.add_class::<track::PyTracker>()?;
+    m.add_class::<track::PyTrackResult>()?;
+    m.add_class::<track::PyTrack>()?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(capabilities, m)?)?;
     m.add_function(wrap_pyfunction!(list_devices, m)?)?;
+    m.add_function(wrap_pyfunction!(discover_onvif, m)?)?;
     m.add("__version__", camtensor::VERSION)?;
     Ok(())
 }

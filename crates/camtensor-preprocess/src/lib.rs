@@ -37,10 +37,20 @@
 //!   (`f16` rounds to nearest even). `u8`: `floor(v + 0.5)` clamped, no
 //!   normalisation. Elements are written in native byte order.
 //!
+//!
+//! # SIMD
+//!
+//! On x86_64 CPUs with AVX2 and F16C (detected at runtime) the sampler uses
+//! hardware gathers and 256-bit stores; elsewhere it runs the portable code,
+//! which the compiler vectorises for the baseline target (SSE2, or NEON on
+//! aarch64). Both produce bit-identical output. Set `CAMTENSOR_NO_SIMD=1` to
+//! force the portable path.
+//!
 //! [`Normalize::affine_coeffs`]: camtensor_core::Normalize::affine_coeffs
 
 mod encode;
 mod sample;
+mod simd;
 mod source;
 #[cfg(test)]
 mod tests;
@@ -132,6 +142,20 @@ pub fn preprocess_into_with(
     out: &mut [u8],
     parallelism: Parallelism,
 ) -> Result<()> {
+    preprocess_impl(src, data, sampling, spec, out, parallelism, simd::avx2_enabled())
+}
+
+/// [`preprocess_into_with`] with an explicit choice of the AVX2 kernels
+/// (`avx2` must only be true if the CPU supports AVX2 and F16C).
+fn preprocess_impl(
+    src: &FrameDesc,
+    data: &[u8],
+    sampling: &Affine2,
+    spec: &TensorSpec,
+    out: &mut [u8],
+    parallelism: Parallelism,
+    avx2: bool,
+) -> Result<()> {
     spec.validate().map_err(|e| Error::Preprocess(e.to_string()))?;
     if out.len() != spec.image_bytes() {
         return Err(Error::Preprocess(format!(
@@ -169,15 +193,55 @@ pub fn preprocess_into_with(
     match parallelism {
         #[cfg(feature = "rayon")]
         Parallelism::Rayon if out_w * out_h >= PAR_MIN_PIXELS => {
-            run_parallel(&sampler, &enc, out_h, dsts);
+            run_parallel(&sampler, &enc, out_h, dsts, avx2);
         }
-        _ => run_band(&sampler, &enc, 0, out_h, dsts),
+        _ => run_band(&sampler, &enc, 0, out_h, dsts, avx2),
     }
     Ok(())
 }
 
 /// Processes output rows `y0..y0 + rows`; `dsts[k]` holds exactly those rows.
-fn run_band(sampler: &Sampler<'_>, enc: &Encoder, y0: usize, rows: usize, dsts: &mut [&mut [u8]]) {
+/// `avx2` selects the AVX2 build of the row pipeline (see [`simd`]).
+fn run_band(
+    sampler: &Sampler<'_>,
+    enc: &Encoder,
+    y0: usize,
+    rows: usize,
+    dsts: &mut [&mut [u8]],
+    avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: `avx2` is only true after runtime detection of AVX2 and
+        // F16C (`simd::avx2_enabled`, or the tests after the same check).
+        return unsafe { run_band_avx2(sampler, enc, y0, rows, dsts) };
+    }
+    let _ = avx2;
+    run_band_impl::<false>(sampler, enc, y0, rows, dsts)
+}
+
+/// [`run_band_impl`] compiled for AVX2 + F16C: the plain loops it inlines
+/// are vectorised with 256-bit registers and the explicit kernels are used.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+fn run_band_avx2(
+    sampler: &Sampler<'_>,
+    enc: &Encoder,
+    y0: usize,
+    rows: usize,
+    dsts: &mut [&mut [u8]],
+) {
+    run_band_impl::<true>(sampler, enc, y0, rows, dsts)
+}
+
+#[inline(always)]
+fn run_band_impl<const AVX2: bool>(
+    sampler: &Sampler<'_>,
+    enc: &Encoder,
+    y0: usize,
+    rows: usize,
+    dsts: &mut [&mut [u8]],
+) {
     let rb = enc.row_bytes();
     let nd = dsts.len();
     let mut ss = SampleScratch::new(sampler.out_w);
@@ -190,15 +254,15 @@ fn run_band(sampler: &Sampler<'_>, enc: &Encoder, y0: usize, rows: usize, dsts: 
             *r = it.next().expect("band buffer holds `rows` rows");
         }
         let row = &mut row[..nd];
-        if sampler.row(y, &mut ss) {
-            enc.encode(&ss.ch, &mut es, row);
+        if sampler.row::<AVX2>(y, &mut ss) {
+            enc.encode::<AVX2>(&ss.ch, &mut es, row);
         } else if let Some(cache) = &pad_cache {
             for (r, c) in row.iter_mut().zip(cache) {
                 r.copy_from_slice(c);
             }
         } else {
             sampler.fill_pad(&mut ss);
-            enc.encode(&ss.ch, &mut es, row);
+            enc.encode::<AVX2>(&ss.ch, &mut es, row);
             let mut cache: [Vec<u8>; 3] = Default::default();
             for (c, r) in cache.iter_mut().zip(row.iter()) {
                 c.extend_from_slice(r);
@@ -209,12 +273,18 @@ fn run_band(sampler: &Sampler<'_>, enc: &Encoder, y0: usize, rows: usize, dsts: 
 }
 
 #[cfg(feature = "rayon")]
-fn run_parallel(sampler: &Sampler<'_>, enc: &Encoder, out_h: usize, dsts: &mut [&mut [u8]]) {
+fn run_parallel(
+    sampler: &Sampler<'_>,
+    enc: &Encoder,
+    out_h: usize,
+    dsts: &mut [&mut [u8]],
+    avx2: bool,
+) {
     use rayon::prelude::*;
 
     let threads = rayon::current_num_threads();
     if threads <= 1 {
-        return run_band(sampler, enc, 0, out_h, dsts);
+        return run_band(sampler, enc, 0, out_h, dsts, avx2);
     }
     let band = out_h.div_ceil(threads * 4).max(8);
     let rb = enc.row_bytes();
@@ -230,6 +300,6 @@ fn run_parallel(sampler: &Sampler<'_>, enc: &Encoder, out_h: usize, dsts: &mut [
     }
     bands.into_par_iter().for_each(|(y0, mut b)| {
         let rows = b[0].len() / rb;
-        run_band(sampler, enc, y0, rows, &mut b[..nd]);
+        run_band(sampler, enc, y0, rows, &mut b[..nd], avx2);
     });
 }

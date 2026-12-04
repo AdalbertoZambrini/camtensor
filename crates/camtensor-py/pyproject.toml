@@ -26,6 +26,9 @@ dynamic = ["version"]
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.22"]
+# Ultralytics is AGPL-3.0: optional, imported only by camtensor.ultralytics.
+ultralytics = ["numpy>=1.22", "torch>=1.13", "ultralytics>=8.3"]
+supervision = ["numpy>=1.22", "supervision>=0.24"]
 test = ["numpy>=1.22", "pytest>=7"]
 
 [project.urls]

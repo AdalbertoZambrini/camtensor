@@ -5,6 +5,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 use crate::output::OutputStats;
+use crate::profile::{Latency, StageLatencies};
 
 /// Statistics of one stream.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -19,10 +20,15 @@ pub struct StreamStats {
     pub connected: bool,
     /// Codec once known.
     pub codec: Option<String>,
-    /// Decoded width.
+    /// Stream (camera) width.
     pub width: u32,
-    /// Decoded height.
+    /// Stream (camera) height.
     pub height: u32,
+    /// Width of the decoded frames (smaller than `width` with decode-time
+    /// scaling; 0 until the first frame).
+    pub decode_width: u32,
+    /// Height of the decoded frames, see `decode_width`.
+    pub decode_height: u32,
     /// Decoder in use (`nvdec`, `ffmpeg`, `jpeg`).
     pub decoder: Option<String>,
     /// Gate state (`warmup`, `idle`, `active`).
@@ -51,6 +57,20 @@ pub struct StreamStats {
     pub avg_latency_ms: f64,
     /// Last error, if any.
     pub last_error: Option<String>,
+    /// Per-stage latencies of this stream's frames (cumulative since the
+    /// stream started; see [`crate::profile`]).
+    pub stages: StageLatencies,
+    /// Bytes held by the pre-event recording buffer (shared with ingest,
+    /// not copied).
+    pub record_buffer_bytes: u64,
+    /// Packets held by the pre-event recording buffer.
+    pub record_buffer_packets: u64,
+    /// Seconds covered by the pre-event recording buffer.
+    pub record_buffer_seconds: f64,
+    /// `true` while a clip is being recorded.
+    pub recording: bool,
+    /// Clips started on this stream.
+    pub clips: u64,
 }
 
 /// Statistics of the whole engine.
@@ -64,6 +84,22 @@ pub struct EngineStats {
     pub streams: Vec<StreamStats>,
     /// Per-output statistics.
     pub outputs: BTreeMap<String, OutputStats>,
+    /// Metadata channel.
+    pub metadata: MetadataStats,
+    /// Trackers registered with `Engine::register_tracker`, by name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub trackers: BTreeMap<String, crate::track::TrackerStats>,
+}
+
+/// Statistics of the metadata channel.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MetadataStats {
+    /// Messages published.
+    pub published: u64,
+    /// Current subscribers (WebSocket clients, MQTT, in-process receivers).
+    pub subscribers: usize,
+    /// Messages skipped by slow subscribers (each subscriber counts).
+    pub dropped: u64,
 }
 
 impl EngineStats {
@@ -75,7 +111,11 @@ impl EngineStats {
             let _ = writeln!(s, "# HELP camtensor_{name} {help}");
             let _ = writeln!(s, "# TYPE camtensor_{name} {kind}");
             for (labels, v) in rows {
-                let _ = writeln!(s, "camtensor_{name}{{{labels}}} {v}");
+                if labels.is_empty() {
+                    let _ = writeln!(s, "camtensor_{name} {v}");
+                } else {
+                    let _ = writeln!(s, "camtensor_{name}{{{labels}}} {v}");
+                }
             }
         };
         let st = |f: &dyn Fn(&StreamStats) -> f64| -> Vec<(String, f64)> {
@@ -123,6 +163,19 @@ impl EngineStats {
             "gauge",
             st(&|x| x.avg_latency_ms),
         );
+        metric(
+            "stream_record_buffer_bytes",
+            "Bytes held by the pre-event recording buffer",
+            "gauge",
+            st(&|x| x.record_buffer_bytes as f64),
+        );
+        metric(
+            "stream_recording",
+            "1 while a clip is being recorded",
+            "gauge",
+            st(&|x| x.recording as u8 as f64),
+        );
+        metric("stream_clips_total", "Clips started", "counter", st(&|x| x.clips as f64));
         let out = |f: &dyn Fn(&OutputStats) -> f64| -> Vec<(String, f64)> {
             self.outputs.iter().map(|(k, v)| (format!("output=\"{}\"", esc(k)), f(v))).collect()
         };
@@ -140,6 +193,90 @@ impl EngineStats {
             "gauge",
             out(&|x| x.queued as f64),
         );
+        let md = &self.metadata;
+        metric(
+            "metadata_published_total",
+            "Metadata messages published",
+            "counter",
+            vec![(String::new(), md.published as f64)],
+        );
+        metric(
+            "metadata_subscribers",
+            "Metadata subscribers",
+            "gauge",
+            vec![(String::new(), md.subscribers as f64)],
+        );
+        metric(
+            "metadata_dropped_total",
+            "Metadata messages skipped by slow subscribers",
+            "counter",
+            vec![(String::new(), md.dropped as f64)],
+        );
+        if !self.trackers.is_empty() {
+            let tr = |f: &dyn Fn(&crate::track::TrackerStats) -> f64| -> Vec<(String, f64)> {
+                self.trackers
+                    .iter()
+                    .map(|(k, v)| (format!("tracker=\"{}\"", esc(k)), f(v)))
+                    .collect()
+            };
+            metric(
+                "tracker_tracks_active",
+                "Live tracks",
+                "gauge",
+                tr(&|x| x.tracks_active as f64),
+            );
+            metric(
+                "tracker_tracks_total",
+                "Tracks confirmed",
+                "counter",
+                tr(&|x| x.tracks_total as f64),
+            );
+            metric(
+                "tracker_detections_total",
+                "Detections given to the tracker",
+                "counter",
+                tr(&|x| x.detections_total as f64),
+            );
+            metric(
+                "tracker_update_us_per_100_detections",
+                "Average tracker CPU time per 100 detections in microseconds",
+                "gauge",
+                tr(&|x| x.update_us_per_100_detections),
+            );
+        }
+        let mut hist = |name: &str, help: &str, rows: Vec<(String, &Latency)>| {
+            let _ = writeln!(s, "# HELP camtensor_{name} {help}");
+            let _ = writeln!(s, "# TYPE camtensor_{name} histogram");
+            for (labels, h) in rows {
+                for (le, n) in h.cumulative_buckets() {
+                    let _ = writeln!(s, "camtensor_{name}_bucket{{{labels},le=\"{le}\"}} {n}");
+                }
+                let n = h.count();
+                let _ = writeln!(s, "camtensor_{name}_bucket{{{labels},le=\"+Inf\"}} {n}");
+                let _ = writeln!(s, "camtensor_{name}_sum{{{labels}}} {}", h.sum_seconds());
+                let _ = writeln!(s, "camtensor_{name}_count{{{labels}}} {n}");
+            }
+        };
+        let rows = |key: &str, id: &str, st: &StageLatencies| -> Vec<(String, Latency)> {
+            st.iter()
+                .into_iter()
+                .map(|(stage, h)| (format!("{key}=\"{}\",stage=\"{stage}\"", esc(id)), h.clone()))
+                .collect()
+        };
+        let stream_rows: Vec<(String, Latency)> =
+            self.streams.iter().flat_map(|x| rows("stream", &x.id, &x.stages)).collect();
+        hist(
+            "stream_stage_seconds",
+            "Time spent in each pipeline stage per stream",
+            stream_rows.iter().map(|(l, h)| (l.clone(), h)).collect(),
+        );
+        let output_rows: Vec<(String, Latency)> =
+            self.outputs.iter().flat_map(|(k, v)| rows("output", k, &v.stages)).collect();
+        hist(
+            "output_stage_seconds",
+            "Time spent in each pipeline stage per output",
+            output_rows.iter().map(|(l, h)| (l.clone(), h)).collect(),
+        );
         s
     }
 }
@@ -148,14 +285,9 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
-/// Removes `user:pass@` from a URL for display.
+/// Removes credentials (`user:pass@`, `password=`) from a URL for display.
 pub fn redact_url(url: &str) -> String {
-    match (url.find("://"), url.rfind('@')) {
-        (Some(scheme), Some(at)) if at > scheme => {
-            format!("{}{}", &url[..scheme + 3], &url[at + 1..])
-        }
-        _ => url.to_string(),
-    }
+    camtensor_core::redact::redact_url(url)
 }
 
 #[cfg(test)]
@@ -164,7 +296,7 @@ mod tests {
 
     #[test]
     fn redacts_credentials() {
-        assert_eq!(redact_url("rtsp://u:p@host:554/x"), "rtsp://host:554/x");
+        assert_eq!(redact_url("rtsp://u:p@host:554/x"), "rtsp://***@host:554/x");
         assert_eq!(redact_url("rtsp://host/x"), "rtsp://host/x");
     }
 
@@ -175,9 +307,24 @@ mod tests {
             devices: vec!["cpu".into()],
             streams: vec![StreamStats { id: "cam\"1".into(), packets: 5, ..Default::default() }],
             outputs: [("det".to_string(), OutputStats { images: 3, ..Default::default() })].into(),
+            metadata: MetadataStats { published: 4, ..Default::default() },
+            trackers: [(
+                "objects".to_string(),
+                crate::track::TrackerStats { tracks_total: 2, ..Default::default() },
+            )]
+            .into(),
         };
         let text = s.to_prometheus();
         assert!(text.contains("camtensor_stream_packets_total{stream=\"cam\\\"1\"} 5"));
         assert!(text.contains("camtensor_output_images_total{output=\"det\"} 3"));
+        assert!(text.contains("camtensor_metadata_published_total 4"));
+        assert!(text.contains("# TYPE camtensor_stream_stage_seconds histogram"));
+        assert!(text.contains(
+            "camtensor_stream_stage_seconds_bucket{stream=\"cam\\\"1\",stage=\"gate\",le=\"+Inf\"} 0"
+        ));
+        assert!(
+            text.contains("camtensor_output_stage_seconds_count{output=\"det\",stage=\"total\"} 0")
+        );
+        assert!(text.contains("camtensor_tracker_tracks_total{tracker=\"objects\"} 2"));
     }
 }

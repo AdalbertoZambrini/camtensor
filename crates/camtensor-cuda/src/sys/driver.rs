@@ -62,6 +62,18 @@ pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 pub const CU_MEMORYTYPE_HOST: c_uint = 1;
 pub const CU_MEMORYTYPE_DEVICE: c_uint = 2;
 
+pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+pub const CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED: c_int = 103;
+pub const CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_WIN32_HANDLE_SUPPORTED: c_int = 104;
+
+pub type CUmemGenericAllocationHandle = u64;
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
+pub const CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: c_int = 1;
+pub const CU_MEM_HANDLE_TYPE_WIN32: c_int = 2;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
+pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
+
 pub const CU_JIT_INFO_LOG_BUFFER: c_int = 3;
 pub const CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES: c_int = 4;
 pub const CU_JIT_ERROR_LOG_BUFFER: c_int = 5;
@@ -112,6 +124,51 @@ impl Default for CUDA_MEMCPY2D {
     }
 }
 
+/// `CUmemLocation`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CUmemLocation {
+    pub type_: c_int,
+    pub id: c_int,
+}
+
+/// `CUmemAllocationProp::allocFlags`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CUmemAllocFlags {
+    pub compressionType: u8,
+    pub gpuDirectRDMACapable: u8,
+    pub usage: u16,
+    pub reserved: [u8; 4],
+}
+
+/// `CUmemAllocationProp` (VMM allocation properties).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CUmemAllocationProp {
+    pub type_: c_int,
+    pub requestedHandleTypes: c_int,
+    pub location: CUmemLocation,
+    /// Windows: `POBJECT_ATTRIBUTES` (NULL: default security).
+    pub win32HandleMetaData: *mut c_void,
+    pub allocFlags: CUmemAllocFlags,
+}
+
+/// `CUmemAccessDesc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CUmemAccessDesc {
+    pub location: CUmemLocation,
+    pub flags: c_int,
+}
+
+/// `CUuuid`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CUuuid {
+    pub bytes: [u8; 16],
+}
+
 dynamic_api! {
     /// Function table of the CUDA driver API.
     pub struct DriverApi {
@@ -160,6 +217,39 @@ dynamic_api! {
             *mut *mut c_void, *mut *mut c_void,
         ) -> CUresult;
     }
+}
+
+dynamic_api! {
+    /// Virtual memory management (CUDA 10.2+) and device UUIDs, loaded
+    /// separately so an older driver only loses inter-process sharing.
+    pub struct VmmApi {
+        cuDeviceGetUuid = "cuDeviceGetUuid_v2": fn(*mut CUuuid, CUdevice) -> CUresult;
+        cuMemGetAllocationGranularity = "cuMemGetAllocationGranularity": fn(*mut usize, *const CUmemAllocationProp, c_int) -> CUresult;
+        cuMemCreate = "cuMemCreate": fn(*mut CUmemGenericAllocationHandle, usize, *const CUmemAllocationProp, u64) -> CUresult;
+        cuMemRelease = "cuMemRelease": fn(CUmemGenericAllocationHandle) -> CUresult;
+        cuMemAddressReserve = "cuMemAddressReserve": fn(*mut CUdeviceptr, usize, usize, CUdeviceptr, u64) -> CUresult;
+        cuMemAddressFree = "cuMemAddressFree": fn(CUdeviceptr, usize) -> CUresult;
+        cuMemMap = "cuMemMap": fn(CUdeviceptr, usize, usize, CUmemGenericAllocationHandle, u64) -> CUresult;
+        cuMemUnmap = "cuMemUnmap": fn(CUdeviceptr, usize) -> CUresult;
+        cuMemSetAccess = "cuMemSetAccess": fn(CUdeviceptr, usize, *const CUmemAccessDesc, usize) -> CUresult;
+        cuMemExportToShareableHandle = "cuMemExportToShareableHandle": fn(*mut c_void, CUmemGenericAllocationHandle, c_int, u64) -> CUresult;
+        cuMemImportFromShareableHandle = "cuMemImportFromShareableHandle": fn(*mut CUmemGenericAllocationHandle, *mut c_void, c_int) -> CUresult;
+    }
+}
+
+static VMM: OnceLock<Result<VmmApi, String>> = OnceLock::new();
+
+/// Loads the VMM entry points (after [`api`] succeeded).
+pub fn vmm_api() -> Result<&'static VmmApi, &'static str> {
+    VMM.get_or_init(|| {
+        api().map_err(str::to_string)?;
+        let lib = open_library(DRIVER_LIBS)?;
+        // SAFETY: `lib` is the CUDA driver; the declared signatures match
+        // cuda.h (CUDA 11.4+ for cuDeviceGetUuid_v2).
+        unsafe { VmmApi::load(lib) }
+    })
+    .as_ref()
+    .map_err(|e| e.as_str())
 }
 
 #[cfg(windows)]
@@ -231,5 +321,16 @@ mod tests {
         assert_eq!(offset_of!(CUDA_MEMCPY2D, dstPitch), 104);
         assert_eq!(offset_of!(CUDA_MEMCPY2D, WidthInBytes), 112);
         assert_eq!(offset_of!(CUDA_MEMCPY2D, Height), 120);
+    }
+
+    #[test]
+    fn vmm_layout() {
+        assert_eq!(size_of::<CUmemLocation>(), 8);
+        assert_eq!(size_of::<CUmemAllocationProp>(), 32);
+        assert_eq!(offset_of!(CUmemAllocationProp, location), 8);
+        assert_eq!(offset_of!(CUmemAllocationProp, win32HandleMetaData), 16);
+        assert_eq!(offset_of!(CUmemAllocationProp, allocFlags), 24);
+        assert_eq!(size_of::<CUmemAccessDesc>(), 12);
+        assert_eq!(size_of::<CUuuid>(), 16);
     }
 }

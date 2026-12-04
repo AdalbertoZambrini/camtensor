@@ -19,6 +19,7 @@ use camtensor_core::{
     Backpressure, Device, Error, FrameMeta, OutputConfig, Result, TensorDesc, TensorSpec,
 };
 
+use crate::profile::{BatchProbe, ItemProbe, StageLatencies, Stages, mono_ns};
 use crate::tensor::{Batch, BatchItem, Tensor, TensorStorage};
 
 /// Allocates a zeroed buffer of the given size on the output's device.
@@ -32,7 +33,15 @@ pub(crate) type ZeroFn = dyn Fn(u64, usize) -> Result<()> + Send + Sync;
 pub(crate) type Fence = Box<dyn FnOnce() + Send>;
 
 /// What a writer returns for a successfully written image.
-pub(crate) type Written = (FrameMeta, Option<camtensor_core::Frame>, Option<Fence>);
+pub(crate) struct Written {
+    pub(crate) meta: FrameMeta,
+    /// Frame kept with the image (`keep_frame`).
+    pub(crate) frame: Option<camtensor_core::Frame>,
+    /// Completion of the device work writing the image.
+    pub(crate) fence: Option<Fence>,
+    /// Stage timestamps for profiling.
+    pub(crate) probe: Option<ItemProbe>,
+}
 
 /// A finished batch waiting for its consumer, with the GPU work it depends on.
 struct Ready {
@@ -74,12 +83,18 @@ pub struct OutputStats {
     pub buffers: usize,
     /// Batches currently queued and not yet received.
     pub queued: usize,
+    /// Per-stage latencies of the images delivered by this output
+    /// (cumulative since the output was created).
+    pub stages: StageLatencies,
 }
 
 struct Filling {
     storage: Arc<TensorStorage>,
     items: Vec<Option<BatchItem>>,
     fences: Vec<Fence>,
+    probes: Vec<ItemProbe>,
+    /// NVTX `batch` range (0 when NVTX is off).
+    range: u64,
     reserved: usize,
     done: usize,
     sealed: bool,
@@ -143,6 +158,8 @@ pub(crate) struct Output {
     cv_space: Condvar,
     cv_flush: Condvar,
     batch_seq: AtomicU64,
+    /// Per-stage latency histograms (shared by the shards of an output).
+    pub(crate) profile: Arc<Stages>,
 }
 
 impl std::fmt::Debug for Output {
@@ -159,6 +176,7 @@ impl Output {
         alloc: Box<AllocFn>,
         zero: Box<ZeroFn>,
         signal: Option<Arc<Signal>>,
+        profile: Arc<Stages>,
     ) -> Result<Arc<Self>> {
         cfg.validate()?;
         let out = Arc::new(Self {
@@ -182,6 +200,7 @@ impl Output {
             cv_space: Condvar::new(),
             cv_flush: Condvar::new(),
             batch_seq: AtomicU64::new(0),
+            profile,
         });
         if out.cfg.batch.max_size > 1 && out.cfg.batch.max_wait_ms > 0 {
             let weak = Arc::downgrade(&out);
@@ -247,6 +266,8 @@ impl Output {
                             storage,
                             items: vec![None; self.cfg.batch.max_size],
                             fences: Vec::new(),
+                            probes: Vec::new(),
+                            range: 0,
                             reserved: 0,
                             done: 0,
                             sealed: false,
@@ -280,6 +301,7 @@ impl Output {
             f.reserved += 1;
             if f.reserved == 1 {
                 f.first = Instant::now();
+                f.range = crate::nvtx::start(c"camtensor/batch");
             }
             let res = (f.id, idx, f.storage.clone());
             if f.reserved == max {
@@ -301,12 +323,14 @@ impl Output {
 
         let mut st = self.state.lock();
         let mut fence = None;
+        let mut probe = None;
         let item = match result {
-            Ok((mut meta, frame, f)) => {
+            Ok(Written { mut meta, frame, fence: f, probe: p }) => {
                 if let Some(n) = st.pending_drops.remove(stream) {
                     meta.dropped_since_last += n;
                 }
                 fence = f;
+                probe = p;
                 Some(BatchItem { meta, valid: true, frame })
             }
             Err(e) => {
@@ -319,6 +343,7 @@ impl Output {
             let f = find_filling(&mut st, id).expect("slot owner");
             f.items[idx] = item;
             f.fences.extend(fence);
+            f.probes.extend(probe);
             f.done += 1;
             f.sealed && f.done == f.reserved
         };
@@ -343,6 +368,7 @@ impl Output {
     }
 
     fn finalize(&self, st: &mut State, f: Filling) {
+        crate::nvtx::end(f.range);
         let spec = &self.cfg.tensor;
         let n = if self.cfg.batch.pad_to_max { self.cfg.batch.max_size } else { f.reserved };
         let img = self.image_bytes();
@@ -371,9 +397,10 @@ impl Output {
             return;
         }
         let desc = TensorDesc::contiguous(self.device, spec.dtype, spec.batch_shape(n));
+        let probe = BatchProbe::new(self.profile.clone(), f.probes, mono_ns());
         let batch = Batch {
             output: self.name.clone(),
-            tensor: Tensor::new(desc, f.storage, 0),
+            tensor: Tensor::new(desc, f.storage, 0).with_probe(Arc::new(probe)),
             items,
             seq: self.batch_seq.fetch_add(1, Ordering::Relaxed),
         };
@@ -422,7 +449,7 @@ impl Output {
     /// Blocks until a batch is available, the output is closed, or the
     /// timeout expires.
     pub(crate) fn recv(&self, timeout: Option<Duration>) -> Result<Batch> {
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut st = self.state.lock();
         loop {
             if let Some(r) = st.ready.pop_front() {
@@ -430,7 +457,9 @@ impl Output {
                 self.cv_space.notify_all();
                 drop(st);
                 // Wait for the GPU outside the lock.
-                return Ok(r.complete());
+                let b = r.complete();
+                b.tensor.mark_delivered();
+                return Ok(b);
             }
             if st.closed {
                 return Err(Error::Closed);
@@ -455,7 +484,11 @@ impl Output {
             self.cv_space.notify_all();
         }
         drop(st);
-        r.map(Ready::complete)
+        r.map(|r| {
+            let b = r.complete();
+            b.tensor.mark_delivered();
+            b
+        })
     }
 
     pub(crate) fn stats(&self) -> OutputStats {
@@ -507,7 +540,7 @@ impl OutputGroup {
         if self.shards.len() == 1 {
             return self.shards[0].recv(timeout);
         }
-        let deadline = timeout.map(|t| Instant::now() + t);
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         loop {
             let seen = self.signal.generation();
             if let Some(b) = self.try_recv() {
@@ -540,6 +573,9 @@ impl OutputGroup {
             t.failed_images += s.failed_images;
             t.buffers += s.buffers;
             t.queued += s.queued;
+        }
+        if let Some(o) = self.shards.first() {
+            t.stages = o.profile.snapshot();
         }
         t
     }
@@ -595,6 +631,7 @@ fn placeholder_meta() -> FrameMeta {
         src_height: 0,
         transform: camtensor_core::Affine2::IDENTITY,
         capture_time_ns: None,
+        rtp_timestamp: None,
         recv_time_ns: 0,
         ready_time_ns: 0,
         dropped_since_last: 0,
@@ -639,6 +676,7 @@ mod tests {
                 Ok(())
             }),
             None,
+            Arc::new(Stages::default()),
         )
         .unwrap()
     }
@@ -651,7 +689,7 @@ mod tests {
         out.submit(stream, &std::sync::atomic::AtomicBool::new(false), |slot| {
             // SAFETY: slot points into a host batch buffer reserved for us.
             unsafe { std::ptr::write_bytes(slot.addr as *mut u8, value, slot.len) };
-            Ok((meta(stream, seq), None, None))
+            Ok(Written { meta: meta(stream, seq), frame: None, fence: None, probe: None })
         })
         .unwrap()
     }

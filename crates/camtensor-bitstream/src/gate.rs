@@ -472,6 +472,7 @@ mod tests {
             seq: x.seq,
             recv_time_ns: x.seq * FRAME_NS,
             capture_time_ns: None,
+            rtp_timestamp: None,
             loss: x.loss,
         }
     }

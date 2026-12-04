@@ -189,6 +189,22 @@ impl CudaDevice {
         self.multiprocessors
     }
 
+    /// 16-byte device UUID (`cuDeviceGetUuid_v2`), stable across processes
+    /// and independent of `CUDA_VISIBLE_DEVICES` ordering.
+    pub fn uuid(&self) -> Result<[u8; 16]> {
+        let api = driver::vmm_api()
+            .map_err(|e| Error::unavailable(format!("cuDeviceGetUuid_v2 unavailable: {e}")))?;
+        let mut u = driver::CUuuid::default();
+        // SAFETY: valid out pointer and device handle.
+        check(unsafe { (api.cuDeviceGetUuid)(&mut u, self.dev) }, "cuDeviceGetUuid")?;
+        Ok(u.bytes)
+    }
+
+    /// [`CudaDevice::uuid`] formatted like `nvidia-smi -L` (`GPU-...`).
+    pub fn uuid_string(&self) -> Result<String> {
+        Ok(crate::ipc::format_uuid(&self.uuid()?))
+    }
+
     /// Raw `CUcontext` (the primary context).
     pub fn raw_context(&self) -> CUcontext {
         self.ctx

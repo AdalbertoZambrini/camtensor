@@ -130,6 +130,9 @@ pub struct Tensor {
     desc: TensorDesc,
     storage: Arc<TensorStorage>,
     offset: usize,
+    /// Profiling of the batch this tensor belongs to: records the
+    /// `release` stage when the last clone is dropped.
+    probe: Option<Arc<crate::profile::BatchProbe>>,
 }
 
 impl fmt::Debug for Tensor {
@@ -145,7 +148,35 @@ impl fmt::Debug for Tensor {
 impl Tensor {
     pub(crate) fn new(desc: TensorDesc, storage: Arc<TensorStorage>, offset: usize) -> Self {
         debug_assert!(offset + desc.byte_len() <= storage.byte_len());
-        Self { desc, storage, offset }
+        Self { desc, storage, offset, probe: None }
+    }
+
+    pub(crate) fn with_probe(mut self, probe: Arc<crate::profile::BatchProbe>) -> Self {
+        self.probe = Some(probe);
+        self
+    }
+
+    /// Records that the batch was handed to a consumer.
+    pub(crate) fn mark_delivered(&self) {
+        if let Some(p) = &self.probe {
+            p.delivered();
+        }
+    }
+
+    /// Wraps existing memory (e.g. device memory imported from another
+    /// process) as a tensor. `desc` must fit in `storage` and name the
+    /// storage's device; the storage is kept alive by the tensor.
+    pub fn from_storage(desc: TensorDesc, storage: TensorStorage) -> camtensor_core::Result<Self> {
+        if desc.byte_len() > storage.byte_len() || desc.device != storage.device() {
+            return Err(camtensor_core::Error::config(format!(
+                "tensor of {} bytes on {} does not fit {} bytes on {}",
+                desc.byte_len(),
+                desc.device,
+                storage.byte_len(),
+                storage.device()
+            )));
+        }
+        Ok(Self { desc, storage: Arc::new(storage), offset: 0, probe: None })
     }
 
     /// Shape, strides, dtype and device.
@@ -229,7 +260,7 @@ impl Tensor {
         let mut desc = self.desc;
         desc.shape[0] = len;
         let offset = self.offset + start * self.desc.strides[0] * self.desc.dtype.size();
-        Some(Tensor { desc, storage: self.storage.clone(), offset })
+        Some(Tensor { desc, storage: self.storage.clone(), offset, probe: self.probe.clone() })
     }
 
     /// Keeps the underlying storage alive (used by FFI exports).
@@ -245,7 +276,9 @@ pub struct BatchItem {
     pub meta: FrameMeta,
     /// `false` for padding slots (`batch.pad_to_max`) or failed slots.
     pub valid: bool,
-    /// Full-resolution decoded frame, when the output has `keep_frame`.
+    /// Decoded frame, when the output has `keep_frame` (full resolution
+    /// unless the stream's `decode_size` shrinks it; see
+    /// [`Frame::scaled_from`]).
     pub frame: Option<Frame>,
 }
 

@@ -177,6 +177,7 @@ fn run(
             seq,
             recv_time_ns: now_ns(),
             capture_time_ns: None,
+            rtp_timestamp: None,
             loss: false,
         };
         seq += 1;

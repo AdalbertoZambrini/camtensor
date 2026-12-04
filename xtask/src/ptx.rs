@@ -20,7 +20,8 @@ type NvrtcResult = c_int;
 type NvrtcProgram = *mut c_void;
 
 /// Kernels to build: (source file, PTX file).
-const KERNELS: &[(&str, &str)] = &[("preprocess.cu", "preprocess.ptx")];
+const KERNELS: &[(&str, &str)] =
+    &[("preprocess.cu", "preprocess.ptx"), ("image_stats.cu", "image_stats.ptx")];
 
 /// NVRTC options used for every kernel.
 const OPTIONS: &[&str] = &["--gpu-architecture=compute_52", "--fmad=false", "--std=c++14"];

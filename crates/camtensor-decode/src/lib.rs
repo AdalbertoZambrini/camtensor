@@ -15,7 +15,7 @@
 //! opened, so a single binary runs on machines with or without a GPU.
 
 use camtensor_core::{
-    Codec, DecoderPref, Device, EncodedPacket, Error, Frame, Result, StreamParams,
+    Codec, DecodePolicy, DecoderPref, Device, EncodedPacket, Error, Frame, Result, StreamParams,
 };
 
 #[cfg(feature = "ffmpeg")]
@@ -87,11 +87,26 @@ pub struct DecoderOptions {
     pub threads: usize,
     /// Number of NVDEC output surfaces / frame pool size hint.
     pub surfaces: usize,
+    /// Decode-time scaling. Applied by NVDEC (frames then carry
+    /// [`Frame::scaled_from`]); CPU decoders ignore it and emit
+    /// full-resolution frames.
+    pub decode_size: DecodePolicy,
+    /// NVDEC: lend the decoder's output surfaces as frame memory instead of
+    /// copying them (see `NvdecDecoder::with_zero_copy` for the consumer
+    /// contract). Ignored by CPU decoders.
+    pub zero_copy: bool,
 }
 
 impl Default for DecoderOptions {
     fn default() -> Self {
-        Self { pref: DecoderPref::Auto, device: Device::Auto, threads: 0, surfaces: 8 }
+        Self {
+            pref: DecoderPref::Auto,
+            device: Device::Auto,
+            threads: 0,
+            surfaces: 8,
+            decode_size: DecodePolicy::FULL,
+            zero_copy: false,
+        }
     }
 }
 
@@ -113,8 +128,13 @@ pub fn open(params: &StreamParams, opts: &DecoderOptions) -> Result<Box<dyn Deco
                 Device::Cuda(i) => i,
                 _ => 0,
             };
-            match nvdec::NvdecDecoder::open(params, ordinal, opts.surfaces) {
-                Ok(d) => return Ok(Box::new(d)),
+            match nvdec::NvdecDecoder::open_with(
+                params,
+                ordinal,
+                opts.surfaces,
+                opts.decode_size.clone(),
+            ) {
+                Ok(d) => return Ok(Box::new(d.with_zero_copy(opts.zero_copy))),
                 Err(e) => errors.push(format!("nvdec: {e}")),
             }
         }

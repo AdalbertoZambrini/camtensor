@@ -7,6 +7,7 @@ independent reference for the values.
 """
 
 import os
+import random
 import shutil
 import socket
 import subprocess
@@ -38,12 +39,21 @@ STILL = os.path.join(ROOT, "testdata", "media", "frames", "bbb-rabbit-1920x1080.
 
 
 def free_even_port():
-    while True:
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            p = s.getsockname()[1]
-        if p % 2 == 0 and p < 60000:
-            return p
+    # Pick random even candidates and check that the port and the next one
+    # are free. bind(0) is no good here: Linux hands out odd ports, and
+    # Windows hands them out in sequence, so a busy box can sit above any
+    # fixed range for thousands of tries.
+    rng = random.Random()
+    for _ in range(1000):
+        p = rng.randrange(20000, 60000, 2)
+        try:
+            with socket.socket() as a, socket.socket() as b:
+                a.bind(("127.0.0.1", p))
+                b.bind(("127.0.0.1", p + 1))
+        except OSError:
+            continue
+        return p
+    raise RuntimeError("no free pair of ports")
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +71,8 @@ def still_stream():
     mtx = subprocess.Popen([MEDIAMTX, yml], cwd=tmp, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     url = f"rtsp://127.0.0.1:{port}/still"
     src = ["-loop", "1", "-framerate", "10", "-i", STILL] if os.path.exists(STILL) else [
-        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=10"]
+        # testsrc2 animates; repeat its first frame so every frame is identical.
+        "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=10,loop=loop=-1:size=1"]
     time.sleep(0.5)
     pub = subprocess.Popen(
         [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-re", *src,

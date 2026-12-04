@@ -11,19 +11,37 @@
 //! (or YUV 4:4:4 planar when the stream is 4:4:4 and the GPU can output it)
 //! and are fully written when emitted. Buffers come from a pool and are
 //! reused once every clone of the frame has been dropped.
+//!
+//! Decode-time scaling: a [`DecodePolicy`] chooses, for every sequence
+//! header (so also after resolution changes), the size of the decoder's
+//! output surface. NVDEC resizes the whole display area into it during
+//! post-processing; the decode (DPB) surfaces keep the coded size, while the
+//! output surfaces, the frame pool and the device-to-device copy shrink.
+//! Scaled frames carry their original size in [`Frame::scaled_from`].
+//!
+//! Zero-copy ([`NvdecDecoder::with_zero_copy`]): instead of the copy and
+//! the blocking synchronisation, the mapped output surface itself is lent
+//! as the frame's memory ([`LentSurface`]): an event recorded on the
+//! decoder's stream tells consumers when it is ready, and the surface is
+//! unmapped once no frame references it and the work the consumer recorded
+//! on it has completed (checked without blocking at the next frame).
+//! At most `LENT_SURFACES` surfaces are lent at once (the decoder has one
+//! more output surface for the copy path); frames that cannot be lent
+//! (more frames displayed by one call, e.g. at end of stream, or frames
+//! still held by a consumer) fall back to a copy. MJPEG always copies.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use camtensor_core::{
-    Codec, ColorMatrix, ColorRange, ColorSpec, Device, EncodedPacket, Error, Frame, FrameData,
-    FrameDesc, PixelFormat, Result, StreamParams,
+    Codec, ColorMatrix, ColorRange, ColorSpec, DecodePolicy, Device, DeviceMemory, EncodedPacket,
+    Error, Frame, FrameData, FrameDesc, PixelFormat, Result, StreamParams,
 };
 use camtensor_cuda::nvdec::{
-    self as nv, CUVIDEOFORMAT, CUVIDPARSERDISPINFO, DecoderConfig, PacketFlags, ParserHandler,
-    PictureParams, Rect, VideoDecoder, VideoParser,
+    self as nv, CUVIDEOFORMAT, CUVIDPARSERDISPINFO, DecoderConfig, LentSurface, PacketFlags,
+    ParserHandler, PictureParams, Rect, VideoDecoder, VideoParser,
 };
-use camtensor_cuda::{BufferPool, Copy2d, CudaDevice, CudaStream};
+use camtensor_cuda::{BufferPool, Copy2d, CudaDevice, CudaStream, DeviceBuffer};
 
 use crate::{Decoder, DecoderKind};
 
@@ -31,6 +49,9 @@ use crate::{Decoder, DecoderKind};
 const CLOCK_RATE: u32 = 90_000;
 /// Max number of pending suppressed timestamps remembered.
 const MAX_SUPPRESSED: usize = 64;
+/// Surfaces lent at once in zero-copy mode (the decoder gets one more
+/// output surface, so the copy path can always map).
+const LENT_SURFACES: usize = 2;
 
 /// NVDEC hardware decoder.
 pub struct NvdecDecoder {
@@ -58,6 +79,8 @@ struct Output {
     surface_height: u32,
     format: PixelFormat,
     color: ColorSpec,
+    /// Display size when the decoder scales (decode-time scaling).
+    scaled_from: Option<(u32, u32)>,
 }
 
 struct State {
@@ -65,6 +88,7 @@ struct State {
     stream: CudaStream,
     codec: Codec,
     cuvid_codec: nv::cudaVideoCodec,
+    policy: DecodePolicy,
     decoder: Option<VideoDecoder>,
     output: Option<Output>,
     pool: Option<BufferPool>,
@@ -72,6 +96,29 @@ struct State {
     suppressed: VecDeque<i64>,
     pending: Vec<Frame>,
     error: Option<Error>,
+    /// Lend mapped surfaces instead of copying them.
+    zero_copy: bool,
+    /// Surfaces currently mapped and lent, oldest first.
+    lent: VecDeque<Arc<LentSurface>>,
+    /// Unmapped surface slots (their events are reused).
+    free: Vec<Arc<LentSurface>>,
+    /// Replaced decoders kept alive (not destroyed) while frames still
+    /// reference surfaces mapped from them.
+    retiring: Vec<Retired>,
+}
+
+/// A replaced decoder and the surfaces still mapped from it.
+struct Retired {
+    decoder: VideoDecoder,
+    surfaces: Vec<Arc<LentSurface>>,
+}
+
+/// The lent surface backing `frame`, if any.
+fn lent_of(frame: &Frame) -> Option<&LentSurface> {
+    match &frame.data {
+        FrameData::Device(m) => m.as_any().downcast_ref::<LentSurface>(),
+        FrameData::Host(_) => None,
+    }
 }
 
 impl NvdecDecoder {
@@ -82,6 +129,18 @@ impl NvdecDecoder {
     /// Returns [`Error::Unavailable`] when the driver, NVDEC or codec support
     /// is missing, so callers can fall back to a CPU decoder.
     pub fn open(params: &StreamParams, ordinal: u32, surfaces: usize) -> Result<Self> {
+        Self::open_with(params, ordinal, surfaces, DecodePolicy::FULL)
+    }
+
+    /// Like [`NvdecDecoder::open`], with decode-time scaling: `policy`
+    /// chooses the output size for every sequence (resolution) the stream
+    /// has.
+    pub fn open_with(
+        params: &StreamParams,
+        ordinal: u32,
+        surfaces: usize,
+        policy: DecodePolicy,
+    ) -> Result<Self> {
         nv::api()?;
         let device = CudaDevice::get(ordinal)?;
         let cuvid_codec = match params.codec {
@@ -110,6 +169,7 @@ impl NvdecDecoder {
             stream,
             codec: params.codec,
             cuvid_codec,
+            policy,
             decoder: None,
             output: None,
             pool: None,
@@ -117,9 +177,25 @@ impl NvdecDecoder {
             suppressed: VecDeque::new(),
             pending: Vec::new(),
             error: None,
+            zero_copy: false,
+            lent: VecDeque::new(),
+            free: Vec::new(),
+            retiring: Vec::new(),
         };
         let parser = VideoParser::new(cuvid_codec, 0, CLOCK_RATE, state)?;
         Ok(Self { parser: Some(parser), cuvid_codec, device })
+    }
+
+    /// Lends the decoder's mapped output surfaces as frame memory instead
+    /// of copying them (see the module documentation). Emitted frames then
+    /// hold a [`LentSurface`]: consumers must wait for it and record their
+    /// use on their CUDA stream, and must not keep the frame beyond the
+    /// next `decode`/`flush` call. Takes effect at the next sequence header.
+    pub fn with_zero_copy(mut self, on: bool) -> Self {
+        if let Some(p) = self.parser.as_mut() {
+            p.handler_mut().zero_copy = on;
+        }
+        self
     }
 
     fn parser(&mut self) -> Result<&mut VideoParser<State>> {
@@ -154,6 +230,10 @@ impl Decoder for NvdecDecoder {
         let device = self.device.clone();
         let _ctx = device.bind()?;
         let parser = self.parser()?;
+        // Unmap the surfaces whose readers are done.
+        if let Err(e) = parser.handler_mut().reclaim() {
+            tracing::debug!("NVDEC unmap: {e}");
+        }
         if !emit {
             let st = parser.handler_mut();
             if st.suppressed.len() >= MAX_SUPPRESSED {
@@ -270,10 +350,16 @@ impl State {
                 bottom: f.coded_height as i32,
             };
         }
-        let width = (area.right - area.left) as u32;
-        let height = (area.bottom - area.top) as u32;
-        let target_w = (width + 1) & !1;
-        let target_h = (height + 1) & !1;
+        let display_w = (area.right - area.left) as u32;
+        let display_h = (area.bottom - area.top) as u32;
+        // Decode-time scaling: NVDEC resizes the display area into an even
+        // target surface. Without it, odd sizes are padded to even ones and
+        // only the visible part is copied out.
+        let scaled = self.policy.target(display_w, display_h);
+        let (width, height, target_w, target_h) = match scaled {
+            Some((w, h)) => (w, h, w, h),
+            None => (display_w, display_h, (display_w + 1) & !1, (display_h + 1) & !1),
+        };
         let surfaces = (f.min_num_decode_surfaces as u32).max(1);
         let config = DecoderConfig {
             codec: self.cuvid_codec,
@@ -282,7 +368,7 @@ impl State {
             coded_width: f.coded_width,
             coded_height: f.coded_height,
             num_decode_surfaces: surfaces,
-            num_output_surfaces: 2,
+            num_output_surfaces: if self.lends() { LENT_SURFACES as u32 + 1 } else { 2 },
             output_format: surface,
             display_area: area,
             target_width: target_w,
@@ -295,17 +381,21 @@ impl State {
             surface_height: target_h,
             format,
             color: color_spec(self.codec, f),
+            scaled_from: scaled.map(|_| (display_w, display_h)),
         };
         if self.decoder.as_ref().map(|d| *d.config()) != Some(config) {
-            // Destroy first: NVDEC sessions are a limited resource.
-            self.decoder = None;
+            // Frames displayed earlier in this parse call may still hold
+            // surfaces of the old decoder: copy them out, unmap what is
+            // free, then destroy (NVDEC sessions are a limited resource).
+            self.retire_decoder();
             self.decoder = Some(VideoDecoder::new(&self.device, &config)?);
             tracing::debug!(
                 codec = %self.codec,
-                width,
-                height,
+                width = display_w,
+                height = display_h,
                 surfaces,
                 ?format,
+                output = %format_args!("{width}x{height}"),
                 "NVDEC decoder created"
             );
         }
@@ -317,9 +407,226 @@ impl State {
         Ok(surfaces as i32)
     }
 
+    /// Zero-copy applies to this stream (MJPEG post-processing runs on the
+    /// legacy default stream: always copied).
+    fn lends(&self) -> bool {
+        self.zero_copy && self.codec != Codec::Mjpeg
+    }
+
+    /// Unmaps every lent surface that no frame references any more and
+    /// whose recorded readers have completed (never blocks).
+    fn reclaim(&mut self) -> Result<()> {
+        if !self.retiring.is_empty() {
+            self.reclaim_retired();
+        }
+        let Some(dec) = &self.decoder else { return Ok(()) };
+        let mut i = 0;
+        while i < self.lent.len() {
+            let s = &self.lent[i];
+            if Arc::strong_count(s) == 1 && s.is_idle()? {
+                let s = self.lent.remove(i).expect("index checked");
+                // SAFETY: mapped by `lend_surface` on this decoder, unmapped
+                // once (removed from `lent`); no frame references it and
+                // every recorded reader has completed.
+                unsafe { dec.unmap_raw(s.device_ptr())? };
+                self.free.push(s);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes room for one more lent surface: waits for the oldest surface
+    /// nobody references any more. Returns `false` when every lent surface
+    /// is still referenced (the caller copies instead).
+    fn make_room(&mut self) -> Result<bool> {
+        self.reclaim()?;
+        if self.lent.len() < LENT_SURFACES {
+            return Ok(true);
+        }
+        let Some(dec) = &self.decoder else { return Ok(false) };
+        let Some(i) = self.lent.iter().position(|s| Arc::strong_count(s) == 1) else {
+            return Ok(false);
+        };
+        let s = self.lent.remove(i).expect("index checked");
+        s.wait_idle()?;
+        // SAFETY: as in `reclaim`, after waiting for the readers.
+        unsafe { dec.unmap_raw(s.device_ptr())? };
+        self.free.push(s);
+        Ok(true)
+    }
+
+    /// Unmaps the surfaces of retired decoders that nobody references any
+    /// more, and destroys a retired decoder once all its surfaces are back.
+    fn reclaim_retired(&mut self) {
+        for r in &mut self.retiring {
+            let mut i = 0;
+            while i < r.surfaces.len() {
+                let s = &r.surfaces[i];
+                if Arc::strong_count(s) == 1 && s.is_idle().unwrap_or(true) {
+                    let s = r.surfaces.swap_remove(i);
+                    // SAFETY: mapped on this (retired) decoder, unmapped once,
+                    // unreferenced and its readers have completed.
+                    if let Err(e) = unsafe { r.decoder.unmap_raw(s.device_ptr()) } {
+                        tracing::debug!("NVDEC unmap: {e}");
+                    }
+                    self.free.push(s);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        self.retiring.retain(|r| !r.surfaces.is_empty());
+    }
+
+    /// Replaces lent surfaces held by frames still waiting in `pending`
+    /// with copies (pooled buffers), so the surfaces can be unmapped before
+    /// the decoder is reconfigured or dropped. The copies run on the
+    /// decoder's stream, after the post-processing that filled the
+    /// surfaces.
+    fn detach_pending(&mut self) -> Result<()> {
+        let mut copied = false;
+        for i in 0..self.pending.len() {
+            let Some(lent) = lent_of(&self.pending[i]) else { continue };
+            let f = &self.pending[i];
+            let packed =
+                FrameDesc::packed(f.desc.width, f.desc.height, f.desc.format, f.desc.color);
+            let need = packed.byte_len();
+            let buf = match &self.pool {
+                Some(p) if p.byte_len() == need => p.get()?,
+                _ => Arc::new(DeviceBuffer::alloc(&self.device, need)?),
+            };
+            let (w, h) = (f.desc.width as usize, f.desc.height as usize);
+            let planes: Vec<(usize, usize, usize)> = match f.desc.format {
+                PixelFormat::Nv12 => vec![(0, w, h), (1, w.div_ceil(2) * 2, h.div_ceil(2))],
+                fmt => (0..fmt.plane_count()).map(|i| (i, w, h)).collect(),
+            };
+            for (p, row, rows) in planes {
+                let src = f.desc.planes[p];
+                let dst = packed.planes[p];
+                // SAFETY: the lent surface is still mapped (we hold a
+                // reference and unmap only after the synchronisation below)
+                // and holds `rows` rows of `src.pitch` bytes for this plane;
+                // `buf` was sized for `packed`.
+                unsafe {
+                    self.stream.memcpy_2d_async(&Copy2d {
+                        src: lent.device_ptr() + src.offset as u64,
+                        src_host: false,
+                        src_pitch: src.pitch,
+                        dst: buf.device_ptr() + dst.offset as u64,
+                        dst_host: false,
+                        dst_pitch: dst.pitch,
+                        width_bytes: row,
+                        height: rows,
+                    })?;
+                }
+            }
+            let f = &mut self.pending[i];
+            f.desc = packed;
+            // Drops this frame's reference to the lent surface (the copy is
+            // queued; the surface stays mapped until we unmap it below).
+            f.data = FrameData::Device(buf);
+            copied = true;
+        }
+        if copied {
+            self.stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    /// Takes the current decoder out (resolution change, drop): copies the
+    /// surfaces pending frames still hold, unmaps every lent surface nobody
+    /// references, and destroys the decoder - unless a frame outside the
+    /// decoder still holds one of its surfaces (a consumer breaking the
+    /// "drop right after preprocessing" contract), in which case the
+    /// decoder is retired and destroyed once those references are gone.
+    fn retire_decoder(&mut self) {
+        if let Err(e) = self.detach_pending() {
+            tracing::warn!("NVDEC: copying pending frames out of lent surfaces failed: {e}");
+            // Never hand out frames whose surfaces may be unmapped.
+            self.pending.retain(|f| lent_of(f).is_none());
+        }
+        let Some(decoder) = self.decoder.take() else {
+            self.lent.clear();
+            return;
+        };
+        let mut held = Vec::new();
+        for s in self.lent.drain(..) {
+            if Arc::strong_count(&s) > 1 {
+                held.push(s);
+                continue;
+            }
+            if let Err(e) = s.wait_idle() {
+                tracing::debug!("NVDEC surface wait: {e}");
+            }
+            // SAFETY: mapped on this decoder, unmapped once, unreferenced and
+            // its readers have completed.
+            if let Err(e) = unsafe { decoder.unmap_raw(s.device_ptr()) } {
+                tracing::debug!("NVDEC unmap: {e}");
+            }
+            self.free.push(s);
+        }
+        if held.is_empty() {
+            drop(decoder);
+        } else {
+            tracing::debug!(n = held.len(), "NVDEC decoder retired while frames hold its surfaces");
+            self.retiring.push(Retired { decoder, surfaces: held });
+        }
+    }
+
+    /// Maps the surface of `info` and lends it as the frame's memory.
+    fn lend_surface(&mut self, info: &CUVIDPARSERDISPINFO, out: Output) -> Result<Frame> {
+        let mut slot = match self.free.pop() {
+            Some(s) if Arc::strong_count(&s) == 1 => s,
+            _ => Arc::new(LentSurface::new(&self.device)?),
+        };
+        let dec = self.decoder.as_ref().ok_or_else(|| Error::decode("no NVDEC decoder"))?;
+        let (ptr, pitch) = dec.map_raw(info, &self.stream)?;
+        let rows = out.surface_height as usize;
+        let mut desc = FrameDesc::packed(out.width, out.height, out.format, out.color);
+        let n_planes = out.format.plane_count();
+        for (i, p) in desc.planes.iter_mut().enumerate().take(n_planes) {
+            *p = camtensor_core::PlaneDesc { offset: pitch * rows * i, pitch };
+        }
+        let len = match out.format {
+            PixelFormat::Nv12 => pitch * rows + pitch * rows.div_ceil(2),
+            _ => pitch * rows * n_planes,
+        };
+        let lent = match Arc::get_mut(&mut slot) {
+            Some(s) => s.lend(ptr, len, &self.stream),
+            None => Err(Error::decode("NVDEC surface slot still referenced")),
+        };
+        if let Err(e) = lent {
+            // SAFETY: just mapped on this decoder, never handed out.
+            let _ = unsafe { dec.unmap_raw(ptr) };
+            return Err(e);
+        }
+        self.lent.push_back(slot.clone());
+        Ok(Frame {
+            desc,
+            data: FrameData::Device(slot),
+            pts: info.timestamp,
+            scaled_from: out.scaled_from,
+        })
+    }
+
     fn on_display(&mut self, info: &CUVIDPARSERDISPINFO) -> Result<()> {
         if let Some(i) = self.suppressed.iter().position(|&p| p == info.timestamp) {
             self.suppressed.remove(i);
+            return Ok(());
+        }
+        if let (true, Some(out)) = (self.lends(), self.output)
+            && self.decoder.is_some()
+            && self.make_room()?
+        {
+            let frame = self.lend_surface(info, out)?;
+            if let Some(dec) = &self.decoder
+                && dec.had_error(info.picture_index) == Some(true)
+            {
+                tracing::debug!(pts = info.timestamp, "NVDEC reported a (concealed) decode error");
+            }
+            self.pending.push(frame);
             return Ok(());
         }
         let (Some(dec), Some(out), Some(pool)) = (&self.decoder, self.output, &self.pool) else {
@@ -367,7 +674,12 @@ impl State {
         if dec.had_error(info.picture_index) == Some(true) {
             tracing::debug!(pts = info.timestamp, "NVDEC reported a (concealed) decode error");
         }
-        self.pending.push(Frame { desc, data: FrameData::Device(buf), pts: info.timestamp });
+        self.pending.push(Frame {
+            desc,
+            data: FrameData::Device(buf),
+            pts: info.timestamp,
+            scaled_from: out.scaled_from,
+        });
         Ok(())
     }
 
@@ -376,6 +688,24 @@ impl State {
             self.error = Some(e);
         }
         0
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.pending.clear();
+        self.retire_decoder();
+        self.reclaim_retired();
+        // Surfaces still referenced outside the decoder (contract broken):
+        // leak their decoders rather than unmap memory someone may read.
+        for r in self.retiring.drain(..) {
+            tracing::warn!(
+                n = r.surfaces.len(),
+                "NVDEC decoder dropped while frames hold its surfaces; leaking it"
+            );
+            std::mem::forget(r.surfaces);
+            std::mem::forget(r.decoder);
+        }
     }
 }
 

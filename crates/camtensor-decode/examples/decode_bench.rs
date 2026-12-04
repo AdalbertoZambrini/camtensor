@@ -79,6 +79,7 @@ fn main() {
             seq: i as u64,
             recv_time_ns: 0,
             capture_time_ns: None,
+            rtp_timestamp: None,
             loss: false,
         })
         .collect();

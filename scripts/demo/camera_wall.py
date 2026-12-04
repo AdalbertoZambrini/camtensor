@@ -257,13 +257,13 @@ def render(fnt, snap, stats, history, t_rel, total, n_streams):
     d.rounded_rectangle((px, y, px + pw, y + 150), 6, fill=CARD)
     yy = y + 12
     for name, val, img_s, col in (
-        ("OpenCV + NumPy", 762, "156 img/s", RED),
-        ("camtensor (NVDEC)", 25, "400 img/s", GREEN),
+        ("OpenCV + NumPy", 1284, "206 img/s", RED),
+        ("camtensor (NVDEC)", 12, "400 img/s", GREEN),
     ):
         d.text((px + 12, yy), name, font=fnt["body"], fill=TEXT)
         t = f"{val}% CPU"
         d.text((px + pw - 12 - d.textlength(t, font=fnt["h"]), yy + 2), t, font=fnt["h"], fill=col)
-        bar(d, px + 12, yy + 24, pw - 24, val / 800, col)
+        bar(d, px + 12, yy + 24, pw - 24, val / 1350, col)
         d.text((px + 12, yy + 38), img_s, font=fnt["small"], fill=MUTED)
         yy += 64
     d.text((px, y + 158), "measured: docs/benchmarks.md", font=fnt["small"], fill=MUTED)
@@ -279,7 +279,7 @@ def render(fnt, snap, stats, history, t_rel, total, n_streams):
             ("camtensor", fnt["big"], col),
             ("camera streams → inference-ready tensors", fnt["sub"], tuple(int(c * fade) for c in MUTED)),
             ("", fnt["sub"], col),
-            ("16 × 1080p cameras · 400 images/s · 25% of one CPU core", fnt["num"], col),
+            ("16 × 1080p cameras · 400 images/s · 12% of one CPU core", fnt["num"], col),
             ("", fnt["sub"], col),
             ("pip install camtensor", fnt["mono"], tuple(int(c * fade) for c in GREEN)),
         ]

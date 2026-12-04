@@ -18,10 +18,14 @@ use camtensor_core::time::now_ns;
 use camtensor_core::{Codec, EncodedPacket, Transport};
 
 use crate::convert::{ParamState, PtsMapper, SrClock, codec_from_encoding, to_pts};
+use crate::onvif;
+use crate::util::percent_decode;
 use crate::{Shared, SourceConfig, SourceEvent};
 
 /// Timeout of each RTSP request phase (connect + DESCRIBE, SETUP, PLAY).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout of the ONVIF stream URI resolution (several SOAP requests).
+const ONVIF_TIMEOUT: Duration = Duration::from_secs(20);
 /// First reconnect delay.
 const MIN_BACKOFF_MS: u64 = 500;
 
@@ -64,7 +68,11 @@ pub(crate) async fn run(
             Ok(End::ReceiverClosed) => break,
             Err(reason) => reason,
         };
-        tracing::warn!(stream = %cfg.stream_id, "rtsp session failed: {reason}");
+        tracing::warn!(
+            stream = %cfg.stream_id,
+            "rtsp session failed: {}",
+            camtensor_core::redact::redact_text(&reason)
+        );
         *shared.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
         if delivered_any {
             backoff.reset();
@@ -86,9 +94,9 @@ pub(crate) async fn run(
     shared.connected.store(false, Ordering::Relaxed);
 }
 
-/// Splits credentials out of the URL; explicit config values win.
-fn prepare_url(cfg: &SourceConfig) -> Result<(Url, Option<Credentials>), String> {
-    let mut url = Url::parse(&cfg.url).map_err(|e| format!("invalid url: {e}"))?;
+/// Splits credentials out of `url`; explicit config values win.
+fn prepare_url(cfg: &SourceConfig, url: &str) -> Result<(Url, Option<Credentials>), String> {
+    let mut url = Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
     let url_user = (!url.username().is_empty()).then(|| percent_decode(url.username()));
     let url_pass = url.password().map(percent_decode);
     let username = cfg.username.clone().or(url_user);
@@ -100,33 +108,105 @@ fn prepare_url(cfg: &SourceConfig) -> Result<(Url, Option<Credentials>), String>
     Ok((url, creds))
 }
 
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
-            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
+async fn timed_for<T, E: std::fmt::Display>(
+    what: &str,
+    limit: Duration,
+    fut: impl Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(format!("{what}: {e}")),
+        Err(_) => Err(format!("{what}: timed out after {} s", limit.as_secs())),
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn timed<T, E: std::fmt::Display>(
     what: &str,
     fut: impl Future<Output = Result<T, E>>,
 ) -> Result<T, String> {
-    match tokio::time::timeout(REQUEST_TIMEOUT, fut).await {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(format!("{what}: {e}")),
-        Err(_) => Err(format!("{what}: timed out after {} s", REQUEST_TIMEOUT.as_secs())),
+    timed_for(what, REQUEST_TIMEOUT, fut).await
+}
+
+/// What a session connects to: the URL and credentials given to retina,
+/// the transport, and the TLS proxy for `rtsps://`.
+struct Target {
+    url: Url,
+    creds: Option<Credentials>,
+    transport: Transport,
+    #[cfg(feature = "tls")]
+    shim: Option<crate::rtsps::Shim>,
+}
+
+impl Target {
+    /// Replaces `e` by the TLS proxy's error (connect, handshake,
+    /// certificate), which is what retina's error stems from.
+    fn explain(&self, e: String) -> String {
+        #[cfg(feature = "tls")]
+        if let Some(t) = self.shim.as_ref().and_then(|s| s.last_error()) {
+            return format!("rtsps: {t}");
+        }
+        e
+    }
+}
+
+/// Resolves `onvif://` URLs, splits credentials and starts the TLS proxy
+/// for `rtsps://`. Runs before every session.
+async fn target(cfg: &SourceConfig) -> Result<Target, String> {
+    let mut url = cfg.url.clone();
+    if url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("onvif://")) {
+        let r = timed_for(
+            "ONVIF",
+            ONVIF_TIMEOUT,
+            onvif::resolve(&cfg.url, cfg.username.as_deref(), cfg.password.as_deref()),
+        )
+        .await?;
+        tracing::info!(
+            stream = %cfg.stream_id,
+            "onvif profile {:?} ({}) -> {}",
+            r.profile.token,
+            r.profile.name,
+            crate::redact_url(&r.uri)
+        );
+        url = r.uri;
+        if !r.same_host {
+            // The camera's URI names another host: the stream's
+            // credentials are the device's, not that host's.
+            let mut cfg = cfg.clone();
+            cfg.username = None;
+            cfg.password = None;
+            return target_url(&cfg, &url).await;
+        }
+    }
+    target_url(cfg, &url).await
+}
+
+/// [`target`] after `onvif://` resolution.
+async fn target_url(cfg: &SourceConfig, url: &str) -> Result<Target, String> {
+    let (url, creds) = prepare_url(cfg, url)?;
+    match url.scheme() {
+        "rtsp" => Ok(Target {
+            url,
+            creds,
+            transport: cfg.transport,
+            #[cfg(feature = "tls")]
+            shim: None,
+        }),
+        #[cfg(feature = "tls")]
+        "rtsps" => {
+            // The proxy authenticates (the Digest URI must be the one sent
+            // to the camera), so retina gets no credentials.
+            let creds = creds.map(|c| (c.username, c.password));
+            let shim = crate::rtsps::start(&url, creds, &cfg.tls).await?;
+            Ok(Target {
+                url: shim.local_url.clone(),
+                creds: None,
+                transport: Transport::Tcp,
+                shim: Some(shim),
+            })
+        }
+        #[cfg(not(feature = "tls"))]
+        "rtsps" => Err("rtsps:// needs camtensor-ingest's `tls` feature".into()),
+        other => Err(format!("unsupported url scheme {other}://")),
     }
 }
 
@@ -137,11 +217,13 @@ async fn run_session(
     st: &mut Persistent,
     delivered_any: &mut bool,
 ) -> Result<End, String> {
-    let (url, creds) = prepare_url(cfg)?;
+    let target = target(cfg).await?;
     let opts = SessionOptions::default()
-        .creds(creds)
+        .creds(target.creds.clone())
         .user_agent(concat!("camtensor/", env!("CARGO_PKG_VERSION")).to_owned());
-    let mut session = timed("DESCRIBE", Session::describe(url, opts)).await?;
+    let mut session = timed("DESCRIBE", Session::describe(target.url.clone(), opts))
+        .await
+        .map_err(|e| target.explain(e))?;
 
     let (idx, codec) = session
         .streams()
@@ -161,7 +243,7 @@ async fn run_session(
                 .collect();
             format!("no H.264/H.265/JPEG video stream (found: {})", found.join(", "))
         })?;
-    let transport = match cfg.transport {
+    let transport = match target.transport {
         Transport::Tcp => RetinaTransport::Tcp(TcpTransportOptions::default()),
         Transport::Udp => RetinaTransport::Udp(UdpTransportOptions::default()),
     };
@@ -174,10 +256,12 @@ async fn run_session(
         "SETUP",
         session.setup(idx, SetupOptions::default().transport(transport).frame_format(format)),
     )
-    .await?;
+    .await
+    .map_err(|e| target.explain(e))?;
     let clock_rate = session.streams()[idx].clock_rate_hz();
     let sdp_fps = session.streams()[idx].framerate().map(f64::from);
-    let playing = timed("PLAY", session.play(PlayOptions::default())).await?;
+    let playing =
+        timed("PLAY", session.play(PlayOptions::default())).await.map_err(|e| target.explain(e))?;
     let mut demuxed = playing.demuxed().map_err(|e| format!("demux: {e}"))?;
 
     let mut params = current_params(codec, demuxed.streams()[idx].parameters(), sdp_fps)
@@ -224,6 +308,9 @@ async fn run_session(
                 let ts = frame.timestamp();
                 let pts = st.pts.map(to_pts(ts.elapsed(), clock_rate), recv);
                 let capture_time_ns = sr.capture_time_ns(ts.timestamp());
+                // The extended timestamp starts at the wire value; truncating
+                // to 32 bits gives back what the server sent.
+                let rtp_timestamp = Some(ts.timestamp() as u32);
                 let data = match params.payload(keyframe, frame.into_data()) {
                     Ok(d) => d,
                     Err(e) => {
@@ -241,6 +328,7 @@ async fn run_session(
                     seq: st.seq,
                     recv_time_ns: recv,
                     capture_time_ns,
+                    rtp_timestamp,
                     loss,
                 };
                 st.seq += 1;
@@ -355,19 +443,41 @@ mod tests {
 
     #[test]
     fn url_credentials() {
-        let (url, creds) = prepare_url(&cfg("rtsp://adm%40in:p%3Ass@cam:554/s1")).unwrap();
+        let p = |c: &SourceConfig| prepare_url(c, &c.url);
+        let (url, creds) = p(&cfg("rtsp://adm%40in:p%3Ass@cam:554/s1")).unwrap();
         assert_eq!(url.as_str(), "rtsp://cam:554/s1");
         let c = creds.unwrap();
         assert_eq!((c.username.as_str(), c.password.as_str()), ("adm@in", "p:ss"));
         let mut c2 = cfg("rtsp://u:p@cam/s");
         c2.password = Some("override".into());
-        let (_, creds) = prepare_url(&c2).unwrap();
+        let (_, creds) = p(&c2).unwrap();
         assert_eq!(creds.unwrap().password, "override");
-        let (_, creds) = prepare_url(&cfg("rtsp://cam/s")).unwrap();
+        let (_, creds) = p(&cfg("rtsp://cam/s")).unwrap();
         assert!(creds.is_none());
-        assert!(prepare_url(&cfg("not a url")).is_err());
-        assert_eq!(percent_decode("a%2"), "a%2");
-        assert_eq!(percent_decode("%zz%41"), "%zzA");
+        assert!(p(&cfg("not a url")).is_err());
+        let (url, creds) = p(&cfg("rtsps://u:p@cam:8322/s")).unwrap();
+        assert_eq!((url.as_str(), creds.unwrap().username.as_str()), ("rtsps://cam:8322/s", "u"));
+    }
+
+    #[tokio::test]
+    async fn targets() {
+        assert!(target(&cfg("http://cam/s")).await.err().unwrap().contains("unsupported"));
+        let t = target(&cfg("rtsp://u:p@cam/s")).await.unwrap();
+        assert_eq!(t.url.as_str(), "rtsp://cam/s");
+        #[cfg(feature = "tls")]
+        {
+            let mut c = cfg("rtsps://u:p@cam.invalid:8322/live?x=1");
+            c.transport = Transport::Udp;
+            let t = target(&c).await.unwrap();
+            assert!(t.creds.is_none() && t.transport == Transport::Tcp);
+            let s = t.url.as_str();
+            assert!(s.starts_with("rtsp://127.0.0.1:") && s.ends_with("/live?x=1"), "{s}");
+            c.tls.fingerprint = Some("zz".into());
+            assert!(target(&c).await.is_err());
+        }
+        // ONVIF resolution failures are reported as such.
+        let e = target(&cfg("onvif://u:p@127.0.0.1:1/")).await.err().unwrap();
+        assert!(e.starts_with("ONVIF:"), "{e}");
     }
 
     #[test]
@@ -392,6 +502,7 @@ mod tests {
             seq,
             recv_time_ns: 0,
             capture_time_ns: None,
+            rtp_timestamp: None,
             loss: false,
         }
     }

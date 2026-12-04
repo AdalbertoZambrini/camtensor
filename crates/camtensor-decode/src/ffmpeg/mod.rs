@@ -365,7 +365,7 @@ impl FfmpegDecoder {
         let desc = FrameDesc::packed(w, h, format, self.color_spec(full, h));
         let mut buf = self.pool.take(desc.byte_len());
         copy_planes(head, &desc, &mut buf)?;
-        sink(Frame { desc, data: FrameData::Host(self.pool.share(buf)), pts });
+        sink(Frame { desc, data: FrameData::Host(self.pool.share(buf)), pts, scaled_from: None });
         Ok(())
     }
 }

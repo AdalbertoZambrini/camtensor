@@ -76,7 +76,7 @@ impl JpegDecoder {
             tracing::debug!(error = %e, "dropping corrupt JPEG");
             return None;
         }
-        Some(Frame { desc, data: FrameData::Host(self.pool.share(buf)), pts })
+        Some(Frame { desc, data: FrameData::Host(self.pool.share(buf)), pts, scaled_from: None })
     }
 }
 

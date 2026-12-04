@@ -352,6 +352,25 @@ impl CudaEvent {
         check(unsafe { (api.cuEventSynchronize)(self.raw) }, "cuEventSynchronize")
     }
 
+    /// `true` when the work captured by the last [`CudaEvent::record`] has
+    /// completed (or the event was never recorded).
+    pub fn query(&self) -> Result<bool> {
+        let api = driver_api()?;
+        let _g = self.device.bind()?;
+        // SAFETY: valid handle.
+        let r = unsafe { (api.cuEventQuery)(self.raw) };
+        match r {
+            driver::CUDA_SUCCESS => Ok(true),
+            driver::CUDA_ERROR_NOT_READY => Ok(false),
+            _ => check(r, "cuEventQuery").map(|_| false),
+        }
+    }
+
+    /// Device the event belongs to.
+    pub fn device(&self) -> &Arc<CudaDevice> {
+        &self.device
+    }
+
     /// Milliseconds between `start` and `self` (both recorded and complete).
     pub fn elapsed_ms(&self, start: &CudaEvent) -> Result<f32> {
         let api = driver_api()?;

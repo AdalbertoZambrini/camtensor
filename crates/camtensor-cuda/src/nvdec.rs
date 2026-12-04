@@ -254,6 +254,17 @@ impl VideoDecoder {
     /// Maps the decoded surface for `info` (post-processing runs on
     /// `stream`). Unmapped when the returned guard is dropped.
     pub fn map(&self, info: &CUVIDPARSERDISPINFO, stream: &CudaStream) -> Result<MappedFrame<'_>> {
+        let (ptr, pitch) = self.map_raw(info, stream)?;
+        Ok(MappedFrame { decoder: self, ptr, pitch })
+    }
+
+    /// Like [`VideoDecoder::map`] without a guard: returns the surface's
+    /// device pointer and pitch. The post-processing that fills the surface
+    /// is queued on `stream`; work on other streams must wait for it (e.g.
+    /// through an event recorded on `stream`). The surface stays mapped
+    /// until [`VideoDecoder::unmap_raw`]; at most `num_output_surfaces`
+    /// surfaces can be mapped at once.
+    pub fn map_raw(&self, info: &CUVIDPARSERDISPINFO, stream: &CudaStream) -> Result<(u64, usize)> {
         let api = api()?;
         let _g = self.device.bind()?;
         let mut proc = sys::CUVIDPROCPARAMS {
@@ -280,7 +291,104 @@ impl VideoDecoder {
             },
             "cuvidMapVideoFrame64",
         )?;
-        Ok(MappedFrame { decoder: self, ptr, pitch: pitch as usize })
+        Ok((ptr, pitch as usize))
+    }
+
+    /// Unmaps a surface mapped with [`VideoDecoder::map_raw`].
+    ///
+    /// # Safety
+    /// `ptr` must come from `map_raw` on this decoder, be unmapped once,
+    /// and no GPU work may still read it (wait for it first).
+    pub unsafe fn unmap_raw(&self, ptr: u64) -> Result<()> {
+        let api = api()?;
+        let _g = self.device.bind()?;
+        // SAFETY: guaranteed by the caller.
+        check(unsafe { (api.cuvidUnmapVideoFrame64)(self.raw, ptr) }, "cuvidUnmapVideoFrame64")
+    }
+}
+
+/// A decoder output surface lent to consumers without a copy: the device
+/// memory of a frame that is still mapped from NVDEC.
+///
+/// Consumers reading it on a CUDA stream must call
+/// [`LentSurface::wait_ready`] on that stream before their work and
+/// [`LentSurface::record_use`] after it, and drop the frame right away
+/// (not keep it): the decoder unmaps the surface once no frame references
+/// it and the recorded work has completed. All readers of one surface must
+/// use the same stream (the last [`LentSurface::record_use`] wins).
+#[derive(Debug)]
+pub struct LentSurface {
+    ptr: u64,
+    len: usize,
+    ordinal: u32,
+    ready: crate::CudaEvent,
+    done: crate::CudaEvent,
+    used: std::sync::atomic::AtomicBool,
+}
+
+impl LentSurface {
+    /// An unmapped surface slot with its two events.
+    pub fn new(device: &Arc<CudaDevice>) -> Result<Self> {
+        Ok(Self {
+            ptr: 0,
+            len: 0,
+            ordinal: device.ordinal(),
+            ready: crate::CudaEvent::new(device, false)?,
+            done: crate::CudaEvent::new(device, false)?,
+            used: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Points the slot at a freshly mapped surface whose content is
+    /// produced by the work queued so far on `stream` (the decoder's).
+    pub fn lend(&mut self, ptr: u64, len: usize, stream: &CudaStream) -> Result<()> {
+        self.ptr = ptr;
+        self.len = len;
+        *self.used.get_mut() = false;
+        self.ready.record(stream)
+    }
+
+    /// Makes `stream` wait (on the GPU) until the surface content is ready.
+    pub fn wait_ready(&self, stream: &CudaStream) -> Result<()> {
+        stream.wait_event(&self.ready)
+    }
+
+    /// Records that the work queued so far on `stream` reads the surface.
+    pub fn record_use(&self, stream: &CudaStream) -> Result<()> {
+        self.done.record(stream)?;
+        self.used.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    /// `true` when every recorded use has completed.
+    pub fn is_idle(&self) -> Result<bool> {
+        if !self.used.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(true);
+        }
+        self.done.query()
+    }
+
+    /// Blocks until every recorded use has completed.
+    pub fn wait_idle(&self) -> Result<()> {
+        if self.used.load(std::sync::atomic::Ordering::Acquire) {
+            self.done.synchronize()?;
+        }
+        Ok(())
+    }
+}
+
+impl camtensor_core::DeviceMemory for LentSurface {
+    fn device_ptr(&self) -> u64 {
+        self.ptr
+    }
+    fn byte_len(&self) -> usize {
+        self.len
+    }
+    fn device_ordinal(&self) -> u32 {
+        self.ordinal
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 
