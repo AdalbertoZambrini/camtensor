@@ -239,7 +239,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "camtensor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "camtensor-bitstream",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-bitstream"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "camtensor-core",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-capi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camtensor",
  "serde_json",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "camtensor",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camtensor-core",
  "camtensor-cuda",
@@ -313,7 +313,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "serde",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-cuda"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camtensor-core",
  "libloading",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-decode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "camtensor-core",
@@ -346,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-ingest"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-preprocess"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camtensor-core",
  "criterion",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camtensor",
  "camtensor-client",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "camtensor-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "camtensor",
@@ -2809,7 +2809,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libloading",
 ]

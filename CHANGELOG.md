@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
 ### Added
 - Decode-time scaling on NVDEC: `decode_size` (engine default and per-stream override: `full`, `auto`, or a `{max_width, max_height}` / `"WxH"` bounding box; Python `add_stream(..., decode_size=...)`, `camtensor bench --decode-size`). `auto` decodes at the smallest even size at which no output up-samples, but never below half the stream's size, because NVDEC scales by more than 2:1 through an intermediate buffer that costs more device memory than the smaller surfaces save. It keeps full resolution for outputs with `keep_frame` or `resize: none`. With a 640×640 letterbox output it decodes 1080p at 960×540 and 4K at 1920×1080: about 5 and 16 MiB less device memory per stream, same throughput. The default stays `full`, CPU decoders ignore the option, and explicit boxes below half size use more memory than `full`. Coordinates stay in camera pixels: `Frame::source_size`, `frame_from_source` / `source_from_frame`, `StreamStats::decode_width` / `decode_height`. See [architecture](docs/architecture.md#decode-time-scaling).
 - Multi-object tracking (`camtensor::track`, `ct.Tracker`; see `docs/tracking.md`): a ByteTrack-style tracker for the detections of any model (Kalman filter on frame timestamps, so motion gating and dropped frames do not break tracks; two-stage high/low score association, Hungarian or greedy matching, tentative/confirmed/lost/removed tracks, one state per stream, boxes in source pixels).
@@ -113,5 +115,6 @@ All notable changes to this project are documented here. The format follows
 - Docker image and a compose file with MediaMTX, simulated cameras and the service (GPU override included).
 - Prometheus metrics, test-media tooling, camera simulation scripts and CI for Linux, Windows and ARM64.
 
-[Unreleased]: https://github.com/AdalbertoZambrini/camtensor/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/AdalbertoZambrini/camtensor/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/AdalbertoZambrini/camtensor/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/AdalbertoZambrini/camtensor/releases/tag/v0.1.0
